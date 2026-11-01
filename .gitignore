@@ -1,0 +1,47 @@
+# 依赖
+node_modules/
+.pnpm-store/
+
+# 构建产物
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# 客户端产物：build.mjs 从 src/ 生成，进 npm 包但不入 git。
+# 安装到 DSH profile 之前必须先 npm run build，否则包里没有 client.js。
+packages/*/client.js
+
+# 发布快照：只在 npm run release 时更新
+.release/
+
+# 门禁报告与本地标记（基线文件在 gate/*.json，必须入库）
+gate-reports/
+gate/reports/
+.gate/
+
+# git worktree 的落点：每棵工作树自己管理内容
+.agents/worktrees/*
+!.agents/worktrees/.gitignore
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# 本地环境变量，绝不入库
+.env
+.env.*
+!.env.example
+
+# 本地覆盖配置
+*.local
+
+# 临时工作目录
+.tmp/

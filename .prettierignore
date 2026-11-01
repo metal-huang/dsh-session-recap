@@ -1,0 +1,25 @@
+# 构建产物：由 packages/*/build.mjs 从 src/ 生成，不要格式化
+packages/*/client.js
+
+# 依赖
+node_modules/
+
+# 门禁自身产物（报告、缓存）
+gate/reports/
+.gate/
+coverage/
+
+# 早期草稿：留作参考，不纳入任何门禁（见 AGENTS.md）
+draft/
+
+# 文档不纳入格式化门禁（文档规范由 docs/ 约束）
+docs/
+*.md
+
+# 锁文件
+package-lock.json
+pnpm-lock.yaml
+
+# 编辑器与系统
+.vscode/
+.idea/
