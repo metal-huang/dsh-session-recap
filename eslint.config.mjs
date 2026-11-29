@@ -49,6 +49,20 @@ export default [
     },
   },
 
+  // Host-side .mjs modules (fork/rename, recap/host) run in Node, not browser.
+  {
+    files: [
+      'packages/*/src/fork/**/*.mjs',
+      'packages/*/src/recap/host.mjs',
+      'packages/*/src/shared/**/*.mjs',
+    ],
+    languageOptions: {
+      ecmaVersion: 2023,
+      sourceType: 'module',
+      globals: { ...globals.node },
+    },
+  },
+
   // Host half, build script and gate scripts run in Node.
   {
     files: ['packages/*/index.js', 'packages/*/build.mjs', 'gate/**/*.mjs', 'test/**/*.js'],

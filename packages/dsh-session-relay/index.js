@@ -1,28 +1,39 @@
 /**
  * Host half of the session-relay plugin.
  *
- * Everything the browser cannot reach lives here: reading session logs and
- * lineage through `ctx.sessionQuery`, calling the model through `ctx.llm`,
- * persisting recap cards through `ctx.storageDomain`, and the single HTTP route
- * the Client half posts to.
- *
- * Skeleton only. `shared/`, `fork/` and `recap/` under `src/` are the three
- * modules docs/handover.md §5 defines; `gate/import_rules.mjs` enforces their
- * dependency direction from the first line of code that lands in them.
+ * 三个功能模块：
+ * - fork/lineage-host：血缘读取（只读）
+ * - fork/rename：分支自动起名
+ * - recap/host：回顾卡片生成与持久化
  */
+
+import { registerAutoRename } from './src/fork/rename.mjs'
+import { registerRecapRoutes } from './src/recap/host.mjs'
 
 export const name = '@local/dsh-session-relay'
 
+const DEFAULTS = {
+  autoRename: true,
+  autoRenameUserMessages: 2,
+  maxTranscriptChars: 60000,
+  maxEventChars: 1500,
+  maxSiblings: 5,
+  maxOutputTokens: 4096,
+  language: 'auto',
+  model: null,
+}
+
+function resolveConfig(config) {
+  return { ...DEFAULTS, ...config }
+}
+
 /**
  * Mount the Host half.
- *
- * No service is listed in a top-level `inject` yet: cordis fails the whole
- * runtime when a required service is absent, so each capability is claimed
- * through a nested `ctx.inject(['service'], …)` as the module that needs it is
- * written.
  * @param ctx - Host context.
+ * @param config - Plugin config from cordis.patch.yml.
  */
-export function apply(ctx) {
-  // Recap route, fork lineage reader and branch naming land here.
-  void ctx
+export function apply(ctx, config) {
+  const cfg = resolveConfig(config)
+  if (cfg.autoRename) registerAutoRename(ctx, cfg)
+  registerRecapRoutes(ctx, cfg)
 }

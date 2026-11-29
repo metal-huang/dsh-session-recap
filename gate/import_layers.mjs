@@ -25,7 +25,7 @@ const ALLOWED = {
   client: new Set(['shared', 'fork', 'recap']),
   fork: new Set(['shared']),
   recap: new Set(['shared']),
-  host: new Set(['shared']),
+  host: new Set(['shared', 'fork', 'recap']),
   shared: new Set(),
   tool: new Set(),
 }
