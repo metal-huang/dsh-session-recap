@@ -24,6 +24,10 @@ export default [
       // Early draft kept for reference; it is rewritten into the package, not
       // maintained in place. See AGENTS.md.
       'draft/**',
+      // Third-party sources kept only as a reference library. The lint gate runs
+      // `lintFiles(['.'])`, the one gate that would otherwise sweep them in and
+      // blow up the warning baseline.
+      '.reference/**',
       // Scratch space for one-off probes; not part of the project.
       '.tmp/**',
       '.release/**',

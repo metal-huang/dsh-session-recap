@@ -17,7 +17,9 @@
 ## 项目结构
 
 - `docs/handover.md` — 需求、边界、设计、验收标准
+- `docs/decisions-2026-11-01.md` — 17 个产品问题的裁定记录，交接文档据此重写
 - `docs/research-2026-11-01.md` — 同类产品调研，交接文档第 2 节的补充与更正
+- `.reference/` — 八个同类插件的源码与精读笔记（`docs/study/`、`docs/source-study.md`）。**它自己是独立的 git 仓库**（自己的 `.git`），主仓库通过 `.gitignore` 完全忽略它，也不纳入任何门禁。只读参考，只迁移做法、不复制代码。查看历史用 `git -C .reference log`
 - `draft/session-recap/` — 早期单插件草稿（可参考，需要改造，待改清单见交接文档第 7 节）。**排除在所有门禁之外**：它的命运是被改造进 `packages/`，就地格式化只会制造一次性大 diff
 - `packages/dsh-session-relay/` — 插件本体
   - `index.js` — Host 半侧（手写）

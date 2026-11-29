@@ -12,6 +12,9 @@ coverage/
 # 早期草稿：留作参考，不纳入任何门禁（见 AGENTS.md）
 draft/
 
+# 参考书：竞品与第三方源码，不纳入任何门禁
+.reference/
+
 # 文档不纳入格式化门禁（文档规范由 docs/ 约束）
 docs/
 *.md

@@ -24,6 +24,9 @@ gate/reports/
 .agents/worktrees/*
 !.agents/worktrees/.gitignore
 
+# 参考书：竞品与第三方源码，只读不管理。来源清单见 .reference/SOURCES.md
+.reference/
+
 # 编辑器与系统
 .vscode/
 .idea/
