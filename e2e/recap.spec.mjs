@@ -23,7 +23,7 @@ async function openRowMenu(page, row) {
   }
 }
 
-// 真实 DSH 浏览器端到端验证：回顾按钮 + 浮层 Markdown 卡片 + 新鲜度置灰 + 侧栏菜单入口 + Fork 血缘嵌套与自动起名。
+// 真实 DSH 浏览器端到端验证：正文右上角常驻状态栏 + 非模态悬浮回顾卡片（不阻塞主对话输入）+ 侧栏菜单入口 + Fork 嵌套与自动起名。
 export default async function recapE2e({ page, h, expect }) {
   const consoleErrors = []
   page.on('console', (msg) => {
@@ -38,13 +38,24 @@ export default async function recapE2e({ page, h, expect }) {
   await page.keyboard.press('Enter')
   await page.waitForTimeout(2500)
 
-  // 2. 验证输入框右侧回顾按钮出现并点击弹出浮层卡片
-  const recapBtn = page.locator('[data-dsh-recap-btn]').first()
-  await recapBtn.waitFor({ state: 'visible', timeout: 15_000 })
-  await recapBtn.click()
+  // 2. 验证正文右上角常驻状态栏默认收起可见，点击展开右上角非模态悬浮卡片
+  const pill = page.locator('[data-dsh-recap-pill]').first()
+  await pill.waitFor({ state: 'visible', timeout: 15_000 })
+  expect((await pill.getAttribute('aria-expanded')) === 'false', '默认状态栏应处于收起态')
+  const pillBox = await pill.boundingBox()
+  expect(pillBox && pillBox.x > 720 && pillBox.y < 100, '常驻状态栏应位于正文右上方顶栏区域')
+
+  await pill.click()
 
   const card = page.locator('[data-dsh-recap-card]')
   await card.waitFor({ state: 'visible', timeout: 15_000 })
+  expect(
+    (await pill.getAttribute('aria-expanded')) === 'true',
+    '展开后状态栏应标记 aria-expanded=true',
+  )
+  expect((await page.locator('.dsh-recap-backdrop').count()) === 0, '非模态卡片不得存在全屏遮罩层')
+  expect((await card.getAttribute('aria-modal')) !== 'true', '非模态卡片不得声明 aria-modal=true')
+
   // 等待模型返回并渲染 Markdown 内容（非 loading）
   await page.waitForFunction(
     () => {
@@ -54,17 +65,28 @@ export default async function recapE2e({ page, h, expect }) {
     { timeout: 20_000 },
   )
   await page.waitForTimeout(300)
-  await h.shot('recap-card')
 
-  // 无新动态时「重新生成」应置灰
-  const regenDisabled = await page
-    .locator('[data-dsh-recap-card] button')
-    .filter({ hasText: /重新生成|Regenerate/ })
-    .first()
-    .isDisabled()
+  const cardBox = await card.boundingBox()
+  expect(
+    cardBox && pillBox && cardBox.x > 720 && cardBox.y >= pillBox.y + pillBox.height,
+    '非模态回顾卡片应贴靠在右上角状态栏正下方',
+  )
+  expect((await card.locator('[data-dsh-recap-statusbar]').count()) === 1, '卡片底部应含常驻状态栏')
+
+  // 关键非模态验证：卡片保持展开时，主输入框依然可以直接输入，不被遮罩拦截
+  await h.typeDraft(page, '卡片展开时继续输入')
+  await page.waitForTimeout(200)
+  expect((await card.isVisible()) === true, '在主输入框打字时非模态回顾卡片应保持展开')
+  await h.shot('recap-card')
+  await h.typeDraft(page, '')
+
+  // 生成完成后常驻状态栏文案应更新为「已回顾 / Recapped」，且「重新生成」置灰
+  const pillText = (await pill.innerText()).trim()
+  expect(/已回顾|Recapped/.test(pillText), `生成后右上角状态栏应更新为已回顾，实际: ${pillText}`)
+  const regenDisabled = await card.locator('[data-dsh-recap-regen]').isDisabled()
   expect(regenDisabled === true, '刚生成完无新动态时「重新生成」按钮应置灰')
 
-  // 3. 隐藏的 [role="menu"] 不得拦截 Esc，按 Esc 必须能关闭回顾卡片
+  // 3. 隐藏的 [role="menu"] 不得拦截 Esc，按 Esc 应将卡片收起回状态栏
   await page.evaluate(() => {
     const ghost = document.createElement('div')
     ghost.setAttribute('role', 'menu')
@@ -74,12 +96,13 @@ export default async function recapE2e({ page, h, expect }) {
   })
   await page.keyboard.press('Escape')
   await page.waitForTimeout(300)
-  expect((await card.count()) === 0, '存在隐藏 [role="menu"] 时按 Esc 仍应关闭回顾卡片')
+  expect((await card.count()) === 0, '存在隐藏 [role="menu"] 时按 Esc 仍应收起回顾卡片')
+  expect((await pill.getAttribute('aria-expanded')) === 'false', '收起后状态栏应恢复收起态')
   await page.evaluate(() => {
     document.querySelector('[data-dsh-recap-test-ghost-menu]')?.remove()
   })
 
-  // 4. 在侧栏找到该会话行，打开「…」菜单，验证「回顾会话」入口并测试 Fork
+  // 4. 在侧栏找到该会话行，打开「…」菜单，验证「回顾会话」入口命中缓存秒开
   const sessionRow = page.locator('[data-row-key^="session:"]').first()
   await sessionRow.waitFor({ state: 'visible', timeout: 15_000 })
   await openRowMenu(page, sessionRow)
@@ -90,14 +113,13 @@ export default async function recapE2e({ page, h, expect }) {
   await menuRecap.click()
   await card.waitFor({ state: 'visible', timeout: 10_000 })
   await page.waitForTimeout(300)
-  // 命中缓存立即展示旧卡片
   const cardText = await card.innerText()
   expect(cardText.includes('在做什么'), '从侧栏菜单打开应立即显示已保存回顾')
-  await page.keyboard.press('Escape')
+  await pill.click()
   await page.waitForTimeout(300)
-  expect((await card.count()) === 0, '从菜单打开的回顾卡片按 Esc 应关闭')
+  expect((await card.count()) === 0, '再次点击右上角状态栏应可收起卡片')
 
-  // 5. 触发真实 DSH Fork（打开同一菜单点 Fork/分叉）并验证分叉嵌套、空父分支叉中叉与 2 条消息自动起名
+  // 5. 触发真实 DSH Fork 并验证侧栏父子嵌套、折叠/展开、空父分支叉中叉与 2 条消息自动起名
   await openRowMenu(page, sessionRow)
   const forkItem = page
     .locator('[role="menuitem"]')
@@ -111,7 +133,6 @@ export default async function recapE2e({ page, h, expect }) {
   const rowCount = await rowsAfterFork.count()
   expect(rowCount >= 2, `Fork 后会话列表应至少有 2 条会话，实际 ${rowCount}`)
 
-  // 验证侧栏父子嵌套与折叠/展开按钮
   const childRow = page.locator('[data-row-key^="session:"][data-dsh-recap-child="true"]').first()
   await childRow.waitFor({ state: 'visible', timeout: 15_000 })
   const toggleBtn = page.locator('[data-dsh-recap-toggle]').first()
@@ -153,7 +174,6 @@ export default async function recapE2e({ page, h, expect }) {
   await page.waitForTimeout(2000)
   await h.typeDraft(page, '顺便把超时重试的单元测试补齐')
   await page.keyboard.press('Enter')
-  // 等待自动起名触发并回写标题（不再带 (1) 后缀）
   await page.waitForFunction(
     (before) => {
       const child = document.querySelector(
@@ -166,20 +186,33 @@ export default async function recapE2e({ page, h, expect }) {
     { timeout: 15_000 },
   )
   await page.waitForTimeout(400)
+  // 切换到 fork 分支后，右上角常驻状态栏应立即显示 ⑂ 分叉标记
+  await page.waitForFunction(
+    () => (document.querySelector('[data-dsh-recap-pill]')?.textContent ?? '').includes('⑂'),
+    { timeout: 10_000 },
+  )
   await h.shot('fork-after-two-msgs')
 
-  // 点开 fork 会话的回顾卡片，验证包含分支关系与可点击跳转按钮
-  await recapBtn.click()
+  // 点开 fork 会话右上角状态栏，验证分支关系与非模态跳转同步
+  await pill.click()
   await card.waitFor({ state: 'visible', timeout: 15_000 })
   await page.waitForTimeout(1500)
+  const forkSessionId = await card.getAttribute('data-dsh-recap-session')
   await h.shot('fork-recap-card')
 
-  // 点击父会话跳转按钮应关闭卡片并切回父会话
   const jumpBtn = card.locator('[data-dsh-recap-jump]').first()
   expect((await jumpBtn.count()) > 0, 'fork 回顾卡片应包含可点击的父会话跳转按钮')
   await jumpBtn.click()
-  await page.waitForTimeout(400)
-  expect((await card.count()) === 0, '点击父会话跳转后回顾卡片应自动关闭')
+  await page.waitForTimeout(500)
+  const afterJumpSessionId = await card.getAttribute('data-dsh-recap-session')
+  expect(
+    afterJumpSessionId && afterJumpSessionId !== forkSessionId,
+    '点击父会话跳转后，非模态回顾卡片应自动同步至父会话内容',
+  )
+
+  await pill.click()
+  await page.waitForTimeout(300)
+  expect((await card.count()) === 0, '点击状态栏应能收起卡片')
 
   const fatal = consoleErrors.filter((e) => !e.includes('favicon') && !e.includes('ResizeObserver'))
   expect(fatal.length === 0, `不应有前端控制台报错，实际: ${fatal.join(' | ')}`)

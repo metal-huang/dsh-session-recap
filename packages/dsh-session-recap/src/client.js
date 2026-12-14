@@ -20,14 +20,24 @@ const DICTS = {
     'recap.buttonReadyTitle': '后台回顾已就绪，点击查看',
     'recap.menuItem': '回顾会话',
     'recap.title': '会话回顾',
-    'recap.close': '关闭',
+    'recap.close': '收起',
     'recap.loading': '正在读取会话并生成回顾…',
     'recap.refreshing': '正在重新生成回顾…',
-    'recap.keep': '保留',
+    'recap.keep': '收起',
+    'recap.generate': '生成回顾',
     'recap.regenerate': '重新生成',
     'recap.retry': '重试',
     'recap.failed': '生成失败',
     'recap.empty': '暂无回顾内容',
+    'recap.unsavedHint': '当前会话还没有生成回顾',
+    'recap.pillIdle': '会话回顾',
+    'recap.pillRecapped': '已回顾',
+    'recap.pillStale': '回顾 · +{count}',
+    'recap.pillReady': '回顾就绪',
+    'recap.pillLoading': '回顾中…',
+    'recap.pillExpandTitle': '展开右上角非模态回顾卡片',
+    'recap.pillCollapseTitle': '收起回顾卡片',
+    'recap.statusUnsaved': '尚未生成回顾',
     'recap.untitled': '未命名会话',
     'recap.branchFamily': '分支关系',
     'recap.parentSession': '父会话',
@@ -50,14 +60,24 @@ const DICTS = {
     'recap.buttonReadyTitle': 'Background recap ready — click to view',
     'recap.menuItem': 'Recap session',
     'recap.title': 'Session Recap',
-    'recap.close': 'Close',
+    'recap.close': 'Collapse',
     'recap.loading': 'Reading session and generating recap…',
     'recap.refreshing': 'Regenerating recap…',
-    'recap.keep': 'Keep',
+    'recap.keep': 'Collapse',
+    'recap.generate': 'Generate recap',
     'recap.regenerate': 'Regenerate',
     'recap.retry': 'Retry',
     'recap.failed': 'Generation failed',
     'recap.empty': 'No recap available yet',
+    'recap.unsavedHint': 'No recap saved for this session yet',
+    'recap.pillIdle': 'Recap',
+    'recap.pillRecapped': 'Recapped',
+    'recap.pillStale': 'Recap · +{count}',
+    'recap.pillReady': 'Recap ready',
+    'recap.pillLoading': 'Recapping…',
+    'recap.pillExpandTitle': 'Expand floating session recap card',
+    'recap.pillCollapseTitle': 'Collapse session recap card',
+    'recap.statusUnsaved': 'Not recapped yet',
     'recap.untitled': 'Untitled session',
     'recap.branchFamily': 'Branch family',
     'recap.parentSession': 'Parent session',
@@ -105,6 +125,10 @@ const SHARED_STYLES = `
   outline: 2px solid var(--dsw-alias-brand-primary, Highlight);
   outline-offset: 1px;
 }
+[data-dsh-recap-btn][data-active="true"] {
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 12%, transparent));
+  color: var(--dsw-alias-brand-primary, CanvasText);
+}
 [data-dsh-recap-dot] {
   position: absolute;
   top: 5px;
@@ -112,9 +136,74 @@ const SHARED_STYLES = `
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: var(--dsw-alias-status-danger, #ef4444);
+  background: var(--dsw-alias-brand-primary, #2563eb);
   box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-layer-1, Canvas);
   pointer-events: none;
+}
+
+/* Conversation top-right resident status pill */
+[data-dsh-recap-pill] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: 190px;
+  padding: 0 9px;
+  border: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 14%, transparent));
+  border-radius: var(--dsw-radius-md, 8px);
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  color: var(--dsw-alias-label-secondary, GrayText);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+[data-dsh-recap-pill]:hover {
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 8%, transparent));
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+[data-dsh-recap-pill][aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 10%, transparent));
+  border-color: var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 22%, transparent));
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+[data-dsh-recap-pill]:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, Highlight);
+  outline-offset: 1px;
+}
+.dsh-recap-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-brand-primary, #2563eb);
+  flex: none;
+}
+.dsh-recap-pill-fork {
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.78;
+  flex: none;
+}
+.dsh-recap-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-recap-pill-chevron {
+  display: block;
+  width: 12px;
+  height: 12px;
+  opacity: 0.68;
+  flex: none;
+  transition: transform 0.15s ease;
+}
+[data-dsh-recap-pill][aria-expanded="true"] .dsh-recap-pill-chevron {
+  transform: rotate(180deg);
 }
 
 /* Sidebar "..." menu item */
@@ -142,30 +231,23 @@ const SHARED_STYLES = `
   outline-offset: -1px;
 }
 
-/* Recap overlay backdrop + card */
-.dsh-recap-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 1200;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(2px);
-}
+/* Non-modal top-right anchored floating recap card */
 [data-dsh-recap-card] {
+  position: fixed;
+  top: var(--dsh-recap-card-top, 52px);
+  right: var(--dsh-recap-card-right, 20px);
+  z-index: 900;
   box-sizing: border-box;
-  width: min(640px, 92vw);
-  max-height: 82vh;
+  width: min(440px, calc(100vw - 32px));
+  max-height: min(68vh, calc(100vh - var(--dsh-recap-card-top, 52px) - 20px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-1, Canvas));
   color: var(--dsw-alias-label-primary, CanvasText);
   border: 1px solid var(--dsw-alias-border-l1, var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 16%, transparent)));
-  border-radius: var(--dsw-radius-lg, 14px);
-  box-shadow: var(--dsw-elevation-modal, var(--dsw-shadow-lv3, 0 16px 48px rgba(0, 0, 0, 0.28)));
+  border-radius: var(--dsw-radius-lg, 12px);
+  box-shadow: var(--dsw-elevation-popover, var(--dsw-shadow-lv2, 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06)));
   font: inherit;
 }
 [data-dsh-recap-card] * {
@@ -177,7 +259,7 @@ const SHARED_STYLES = `
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 14px 16px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 12%, transparent));
   flex: none;
 }
@@ -234,9 +316,9 @@ const SHARED_STYLES = `
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 16px 20px;
-  font-size: 14px;
-  line-height: 1.7;
+  padding: 14px 16px;
+  font-size: 13.5px;
+  line-height: 1.65;
 }
 .dsh-recap-status {
   padding: 28px 12px;
@@ -542,6 +624,8 @@ const SHARED_STYLES = `
 
 @media (prefers-reduced-motion: reduce) {
   [data-dsh-recap-btn],
+  [data-dsh-recap-pill],
+  .dsh-recap-pill-chevron,
   .dsh-recap-toggle,
   .dsh-recap-toggle svg {
     transition: none;

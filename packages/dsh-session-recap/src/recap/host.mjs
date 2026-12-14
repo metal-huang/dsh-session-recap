@@ -12,6 +12,7 @@ import { foldEvents, splitInheritedAndOwn } from '../shared/extract.mjs'
 import {
   buildForkTree,
   getLineage,
+  isOrdinaryFork,
   listSessionSummaries,
   readSessionLog,
 } from '../shared/lineage.mjs'
@@ -405,14 +406,22 @@ function createRecapGetHandler(ctx, store) {
     const saved = store.get('recaps', parsed.sessionId)
     const snap = await readSessionLog(ctx, parsed.sessionId)
     const freshness = computeFreshness(saved, snap?.events?.length ?? 0)
+    const isFork = Boolean(snap && isOrdinaryFork(snap.header, snap.inheritedEventCount))
 
     if (saved) {
       return jsonResponse(
-        { ok: true, exists: true, markdown: saved.markdown, meta: saved.meta, ...freshness },
+        {
+          ok: true,
+          exists: true,
+          isFork,
+          markdown: saved.markdown,
+          meta: saved.meta,
+          ...freshness,
+        },
         200,
       )
     }
-    return jsonResponse({ ok: true, exists: false, ...freshness }, 200)
+    return jsonResponse({ ok: true, exists: false, isFork, ...freshness }, 200)
   }
 }
 
