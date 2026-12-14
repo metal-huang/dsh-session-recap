@@ -57,13 +57,11 @@ function resolveConfig(config) {
  */
 export function apply(ctx, config) {
   const cfg = resolveConfig(config)
-  if (!cfg.features.fork && !cfg.features.recap) return
-
-  const store = openRelayStore(ctx)
-  if (typeof ctx.effect === 'function') {
+  const store = cfg.features.fork || cfg.features.recap ? openRelayStore(ctx) : undefined
+  if (store && typeof ctx.effect === 'function') {
     ctx.effect(() => () => store.close(), 'session-relay: store')
   }
 
   if (cfg.features.fork) registerForkTracking(ctx, cfg, store)
-  if (cfg.features.recap || cfg.features.fork) registerRecapRoutes(ctx, cfg, store)
+  registerRecapRoutes(ctx, cfg, store)
 }

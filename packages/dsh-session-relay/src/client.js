@@ -702,6 +702,82 @@ function getOptionalService(ctx, name) {
   }
 }
 
+const DEFAULT_CLIENT_CONFIG = {
+  features: { fork: true, recap: true },
+  autoRecap: true,
+  autoRecapIdleMinutes: 3,
+  language: 'auto',
+}
+
+/**
+ * Parse a numeric idle-minutes setting, falling back to the default when unset or invalid.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseIdleMinutes(value) {
+  if (value === null || value === undefined || value === '') {
+    return DEFAULT_CLIENT_CONFIG.autoRecapIdleMinutes
+  }
+  const num = Number(value)
+  return Number.isFinite(num) ? num : DEFAULT_CLIENT_CONFIG.autoRecapIdleMinutes
+}
+
+/**
+ * Normalize a Host `/api/session-relay/config` payload with safe defaults.
+ * @param {any} data
+ * @returns {typeof DEFAULT_CLIENT_CONFIG}
+ */
+function normalizeClientConfig(data) {
+  if (!data || data.ok !== true) return DEFAULT_CLIENT_CONFIG
+  const rawFeatures = data.features && typeof data.features === 'object' ? data.features : {}
+  const language =
+    typeof data.language === 'string' && data.language
+      ? data.language
+      : DEFAULT_CLIENT_CONFIG.language
+  return {
+    features: {
+      fork: rawFeatures.fork !== false,
+      recap: rawFeatures.recap !== false,
+    },
+    autoRecap: data.autoRecap !== false,
+    autoRecapIdleMinutes: parseIdleMinutes(data.autoRecapIdleMinutes),
+    language,
+  }
+}
+
+/**
+ * Fetch Host feature & auto-recap configuration once, falling back to defaults on error/404.
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<typeof DEFAULT_CLIENT_CONFIG>}
+ */
+async function fetchClientConfig(signal) {
+  try {
+    const resp = await apiFetch('/api/session-relay/config', {}, signal)
+    if (!resp?.ok) return DEFAULT_CLIENT_CONFIG
+    const data = await resp.json().catch(() => null)
+    return normalizeClientConfig(data)
+  } catch {
+    return DEFAULT_CLIENT_CONFIG
+  }
+}
+
+/**
+ * Mount enabled feature modules using resolved Host configuration.
+ * @param {any} ctx
+ * @param {typeof DEFAULT_CLIENT_CONFIG} cfg
+ * @param {{ t: Function, lang: string, getLang: Function, apiFetch: Function }} baseShared
+ */
+function mountFeatures(ctx, cfg, baseShared) {
+  const shared = {
+    ...baseShared,
+    autoRecap: cfg.autoRecap !== false,
+    autoRecapIdleMinutes: Number(cfg.autoRecapIdleMinutes ?? 3),
+    language: cfg.language,
+  }
+  if (cfg.features.fork === true) applyForkClient(ctx, shared)
+  if (cfg.features.recap === true) applyRecapClient(ctx, shared)
+}
+
 /**
  * Mount the Client half.
  * @param {any} ctx - Client context.
@@ -714,8 +790,19 @@ export function apply(ctx) {
 
   const t = createTranslator(locale)
   const getLang = () => resolveLang(locale)
-  const shared = { t, lang: getLang(), getLang, apiFetch }
+  const baseShared = { t, lang: getLang(), getLang, apiFetch }
 
-  applyForkClient(ctx, shared)
-  applyRecapClient(ctx, shared)
+  let disposed = false
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  ctx.effect?.(() => {
+    return () => {
+      disposed = true
+      controller?.abort()
+    }
+  }, 'session-relay: config loader')
+
+  void fetchClientConfig(controller?.signal).then((cfg) => {
+    if (disposed || controller?.signal.aborted) return
+    mountFeatures(ctx, cfg, baseShared)
+  })
 }

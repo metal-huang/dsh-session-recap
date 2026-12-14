@@ -38,6 +38,17 @@ export default async function ({ instance, h, expect }) {
 
   const headers = { 'content-type': 'application/json', cookie }
 
+  const configRes = await h.post('/api/session-relay/config', {}, { headers })
+  expect(configRes.status === 200, `config 应返回 200，实际 ${configRes.status}`)
+  expect(
+    configRes.json?.ok === true &&
+      typeof configRes.json?.features?.fork === 'boolean' &&
+      typeof configRes.json?.features?.recap === 'boolean' &&
+      typeof configRes.json?.autoRecap === 'boolean' &&
+      typeof configRes.json?.autoRecapIdleMinutes === 'number',
+    `config 响应结构异常: ${JSON.stringify(configRes.json)}`,
+  )
+
   const treeRes = await h.post('/api/session-relay/fork-tree', {}, { headers })
   expect(treeRes.status === 200, `fork-tree 应返回 200，实际 ${treeRes.status}`)
   expect(treeRes.json?.ok === true, `fork-tree ok=true，实际 ${JSON.stringify(treeRes.json)}`)

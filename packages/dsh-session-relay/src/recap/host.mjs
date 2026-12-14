@@ -1,7 +1,8 @@
 /**
  * Recap Host 侧：HTTP 路由、结构化回顾生成、新鲜度计算、并发锁与分叉树查询。
  *
- * 三条路由均通过 ctx.connection.fetch.register 注册（POST + streaming）：
+ * 四条路由均通过 ctx.connection.fetch.register 注册（POST + streaming）：
+ * - POST /api/session-relay/config      读取生效的功能开关与自动回顾配置
  * - POST /api/session-relay/recap       生成或读取回顾卡片（只读会话日志）
  * - POST /api/session-relay/recap/get   读取已持久化卡片与实时新鲜度
  * - POST /api/session-relay/fork-tree   读取分叉树与平铺血缘索引 byId
@@ -97,6 +98,24 @@ async function parseSessionRequest(request) {
     }
   }
   return { body, sessionId }
+}
+
+/**
+ * 排空并校验无需必填字段的 POST streaming 请求体，防止 DSH bridge 未消费请求流导致连接重置。
+ * @param {Request} request
+ * @returns {Promise<Response | null>}
+ */
+async function drainOptionalJson(request) {
+  let body
+  try {
+    body = await readBoundedJson(request, MAX_REQUEST_BYTES)
+  } catch {
+    body = undefined
+  }
+  if (!body || typeof body !== 'object') {
+    return jsonResponse({ ok: false, code: 'invalid_request', error: '请求体非法' }, 400)
+  }
+  return null
 }
 
 /**
@@ -510,15 +529,54 @@ function buildForkLookup(summaries, tree) {
 }
 
 /**
- * 构建 POST /api/session-relay/fork-tree 处理器。
+ * 构建 POST /api/session-relay/config 处理器（始终暴露生效的功能开关与自动回顾配置）。
+ */
+function createConfigHandler(config) {
+  return async (request) => {
+    const err = await drainOptionalJson(request)
+    if (err) return err
+    return jsonResponse(
+      {
+        ok: true,
+        features: {
+          fork: config?.features?.fork !== false,
+          recap: config?.features?.recap !== false,
+        },
+        autoRecap: config?.autoRecap !== false,
+        autoRecapIdleMinutes: config?.autoRecapIdleMinutes ?? 3,
+        language: config?.language ?? 'auto',
+      },
+      200,
+    )
+  }
+}
+
+/**
+ * 执行一次完整的分叉树与平铺索引构建。
+ */
+async function buildForkTreePayload(ctx, store) {
+  await store.ready
+  const summaries = (await listSessionSummaries(ctx, store.mapOf('lineage'))) ?? []
+  const tree = buildForkTree(summaries)
+  const byId = buildForkLookup(summaries, tree)
+  return { ok: true, tree, byId }
+}
+
+/**
+ * 构建 POST /api/session-relay/fork-tree 处理器（并发请求共享单次在途扫描）。
  */
 function createForkTreeHandler(ctx, store) {
-  return async () => {
-    await store.ready
-    const summaries = (await listSessionSummaries(ctx, store.mapOf('lineage'))) ?? []
-    const tree = buildForkTree(summaries)
-    const byId = buildForkLookup(summaries, tree)
-    return jsonResponse({ ok: true, tree, byId }, 200)
+  let pendingForkTree = null
+  return async (request) => {
+    const err = await drainOptionalJson(request)
+    if (err) return err
+    if (!pendingForkTree) {
+      pendingForkTree = buildForkTreePayload(ctx, store).finally(() => {
+        pendingForkTree = null
+      })
+    }
+    const payload = await pendingForkTree
+    return jsonResponse(payload, 200)
   }
 }
 
@@ -575,7 +633,7 @@ function withConnection(ctx, fn) {
 }
 
 /**
- * 注册回顾与分叉树 HTTP 路由（遵循 features 开关）。
+ * 注册配置、回顾与分叉树 HTTP 路由（config 始终暴露，其余路由遵循 features 开关）。
  * @param {any} ctx Host context
  * @param {any} config 插件配置
  * @param {any} store 持久化存储实例
@@ -583,10 +641,10 @@ function withConnection(ctx, fn) {
 export function registerRecapRoutes(ctx, config, store) {
   const recapEnabled = config?.features?.recap !== false
   const forkEnabled = config?.features?.fork !== false
-  if (!recapEnabled && !forkEnabled) return
 
   const inflight = new Set()
   withConnection(ctx, (host) => {
+    registerStreamingRoute(host, '/api/session-relay/config', createConfigHandler(config))
     if (recapEnabled) {
       registerStreamingRoute(
         host,

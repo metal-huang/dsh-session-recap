@@ -10,7 +10,7 @@ import React from 'react'
 const ROW_KEY_ATTR = 'data-row-key'
 const SESSION_PREFIX = 'session:'
 const COLLAPSED_STORAGE_KEY = 'dsh-session-relay.collapsedParents'
-const REFRESH_INTERVAL_MS = 15_000
+const HEARTBEAT_INTERVAL_MS = 60_000
 const SYNC_DEBOUNCE_MS = 100
 const MAX_VISUAL_DEPTH = 4
 
@@ -446,6 +446,22 @@ function cleanupSidebarDom() {
 
 // ── Sidebar observer & session subscription helpers ─────────────────────────
 
+function isDocumentVisible() {
+  return typeof document !== 'undefined' && document.visibilityState === 'visible'
+}
+
+function readDomSessionIdsSignature() {
+  if (typeof document === 'undefined') return ''
+  const rows = document.querySelectorAll(`[${ROW_KEY_ATTR}^="${SESSION_PREFIX}"]`)
+  const ids = new Set()
+  for (const row of rows) {
+    const key = row.getAttribute(ROW_KEY_ATTR) ?? ''
+    const sessionId = key.slice(SESSION_PREFIX.length)
+    if (sessionId) ids.add(sessionId)
+  }
+  return [...ids].sort().join(',')
+}
+
 function findSidebarRoot() {
   if (typeof document === 'undefined') return null
   const firstRow = document.querySelector(`[${ROW_KEY_ATTR}^="${SESSION_PREFIX}"]`)
@@ -557,6 +573,9 @@ export function applyForkClient(ctx, options = {}) {
   let syncing = false
   let disposed = false
   let debounceTimer = null
+  let pendingDomCheck = false
+  let lastDomSessionSig = readDomSessionIdsSignature()
+  let refreshSeq = 0
   let observedTarget = null
   let observer = null
 
@@ -579,7 +598,7 @@ export function applyForkClient(ctx, options = {}) {
     observer?.disconnect()
     observedTarget = target
     observer = new MutationObserver(() => {
-      if (!syncing) scheduleSync()
+      if (!syncing) scheduleSync(true)
     })
     observer.observe(target, { childList: true, subtree: true })
   }
@@ -606,44 +625,60 @@ export function applyForkClient(ctx, options = {}) {
     }
   }
 
-  function scheduleSync() {
+  function refreshIfDomSessionsChanged() {
+    const nextSig = readDomSessionIdsSignature()
+    if (nextSig === lastDomSessionSig) return
+    lastDomSessionSig = nextSig
+    void refreshForkTree()
+  }
+
+  function scheduleSync(checkDomSessions = false) {
     if (disposed) return
+    if (checkDomSessions) pendingDomCheck = true
     if (debounceTimer !== null) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(() => {
       debounceTimer = null
+      const shouldCheck = pendingDomCheck
+      pendingDomCheck = false
       syncSidebarForks()
+      if (shouldCheck) refreshIfDomSessionsChanged()
     }, SYNC_DEBOUNCE_MS)
   }
 
   async function refreshForkTree() {
+    const seq = ++refreshSeq
     const payload = await fetchForkTree(apiFetch)
-    if (disposed || !payload) return
+    if (disposed || !payload || seq !== refreshSeq) return
     store.setTreeData(payload.tree, payload.byId)
     syncSidebarForks()
   }
 
   registerForkSlots(ctx?.slots, store, t, (active) => {
     slotLeadingActive = active
-    scheduleSync()
+    scheduleSync(false)
   })
 
   attachObserver()
   void refreshForkTree()
 
-  const triggerRefresh = () => {
+  const triggerVisibleRefresh = () => {
+    if (!isDocumentVisible()) return
     void refreshForkTree()
   }
-  const intervalId = setInterval(triggerRefresh, REFRESH_INTERVAL_MS)
-  globalThis.addEventListener?.('focus', triggerRefresh)
-  const unsubSessions = subscribeSessionChanges(ctx, triggerRefresh)
+  const triggerSessionRefresh = () => {
+    void refreshForkTree()
+  }
+  const heartbeatId = setInterval(triggerVisibleRefresh, HEARTBEAT_INTERVAL_MS)
+  globalThis.addEventListener?.('focus', triggerVisibleRefresh)
+  const unsubSessions = subscribeSessionChanges(ctx, triggerSessionRefresh)
 
   ctx?.effect?.(() => {
     return () => {
       disposed = true
-      clearInterval(intervalId)
+      clearInterval(heartbeatId)
       if (debounceTimer !== null) clearTimeout(debounceTimer)
       observer?.disconnect()
-      globalThis.removeEventListener?.('focus', triggerRefresh)
+      globalThis.removeEventListener?.('focus', triggerVisibleRefresh)
       unsubSessions?.()
       cleanupSidebarDom()
     }

@@ -13,6 +13,7 @@ import {
   prefixFingerprint,
   matchesPrefix,
   inferParentId,
+  clearInferenceCache,
   readSessionLog,
   readAuthoritativeTitle,
   listSessionSummaries,
@@ -230,46 +231,162 @@ test('isOrdinaryFork, prefixFingerprint, matchesPrefix, and inferParentId handle
   assert.equal(isOrdinaryFork({ isSeeded: false }, 0), false)
 
   const sharedPrefix = [makeUserEvent(0, 'root q'), makeAssistantEvent(1, 'root a', true)]
+  const forkAOwn = makeUserEvent(2, 'fork-A own turn')
   const rootSnap = {
     id: 'root',
-    header: { id: 'root', createdAt: 1000, isSeeded: false },
+    header: { id: 'root', createdAt: 100, isSeeded: false },
     inheritedEventCount: 0,
     events: [...sharedPrefix, makeUserEvent(2, 'root follow-up')],
   }
-  const childSnap = {
-    id: 'child',
-    header: { id: 'child', createdAt: 2000, isSeeded: true },
+  const forkASnap = {
+    id: 'fork-A',
+    header: { id: 'fork-A', createdAt: 200, isSeeded: true },
     inheritedEventCount: 2,
-    events: [...sharedPrefix, makeUserEvent(2, 'child branch')],
+    events: [...sharedPrefix, forkAOwn],
   }
-  const grandchildSnap = {
-    id: 'grandchild',
-    header: { id: 'grandchild', createdAt: 3000, isSeeded: true },
+  const forkBSnap = {
+    id: 'fork-B',
+    header: { id: 'fork-B', createdAt: 300, isSeeded: true },
     inheritedEventCount: 2,
-    events: [...sharedPrefix, makeUserEvent(2, 'grandchild branch')],
+    events: [...sharedPrefix, makeUserEvent(2, 'fork-B own turn')],
+  }
+  const forkCSnap = {
+    id: 'fork-C',
+    header: { id: 'fork-C', createdAt: 300, isSeeded: true },
+    inheritedEventCount: 3,
+    events: [...sharedPrefix, forkAOwn, makeUserEvent(3, 'fork-C grandchild')],
   }
   const subagentSnap = {
     id: 'sub',
-    header: { id: 'sub', createdAt: 2500, isSeeded: true, origin: 'subagent' },
+    header: { id: 'sub', createdAt: 250, isSeeded: true, origin: 'subagent' },
     inheritedEventCount: 2,
-    events: [...sharedPrefix, makeUserEvent(2, 'sub work')],
+    events: [...sharedPrefix, forkAOwn],
   }
 
-  const fp = prefixFingerprint(grandchildSnap.events, 2)
-  assert.ok(fp)
-  assert.equal(matchesPrefix(rootSnap.events, fp), true)
-  assert.equal(matchesPrefix(childSnap.events, fp), true)
-  assert.equal(matchesPrefix(sharedPrefix.slice(0, 1), fp), false)
+  const fp2 = prefixFingerprint(forkBSnap.events, 2)
+  assert.ok(fp2)
+  assert.equal(matchesPrefix(rootSnap.events, fp2), true)
+  assert.equal(matchesPrefix(forkASnap.events, fp2), true)
+  assert.equal(matchesPrefix(sharedPrefix.slice(0, 1), fp2), false)
 
-  // Closest ancestor (child, createdAt 2000) beats root (1000); subagent (2500) is excluded.
-  const all = [rootSnap, childSnap, subagentSnap, grandchildSnap]
-  assert.equal(inferParentId(grandchildSnap, all), 'child')
-  assert.equal(inferParentId(childSnap, all), 'root')
+  const all = [rootSnap, forkASnap, forkBSnap, subagentSnap, forkCSnap]
+  // 1) Same-cut siblings: fork-B (cut=2) MUST NOT pick sibling fork-A (cut=2); root (cut=0) wins.
+  assert.equal(inferParentId(forkASnap, all), 'root')
+  assert.equal(inferParentId(forkBSnap, all), 'root')
+  // 2) True fork-of-a-fork: fork-C (cut=3) inherits fork-A's own e2 -> fork-A (cut=2 < 3) wins.
+  assert.equal(inferParentId(forkCSnap, all), 'fork-A')
+  // Subagent is excluded as target and as candidate.
   assert.equal(inferParentId(subagentSnap, all), undefined)
   assert.equal(
     inferParentId({ id: 'legacy', header: { parentSession: 'explicit-p' }, events: [] }, all),
     'explicit-p',
   )
+})
+
+test('inferParentId tie-breaks by highest inheritedEventCount, then earliest createdAt, then id', () => {
+  const shared3 = [
+    makeUserEvent(0, 'u0'),
+    makeAssistantEvent(1, 'a1', true),
+    makeUserEvent(2, 'u2'),
+  ]
+  const rootLate = {
+    id: 'root-late',
+    header: { id: 'root-late', createdAt: 200, isSeeded: false },
+    inheritedEventCount: 0,
+    events: shared3,
+  }
+  const rootEarlyB = {
+    id: 'root-b',
+    header: { id: 'root-b', createdAt: 100, isSeeded: false },
+    inheritedEventCount: 0,
+    events: shared3,
+  }
+  const rootEarlyA = {
+    id: 'root-a',
+    header: { id: 'root-a', createdAt: 100, isSeeded: false },
+    inheritedEventCount: 0,
+    events: shared3,
+  }
+  const midFork = {
+    id: 'mid-fork',
+    header: { id: 'mid-fork', createdAt: 250, isSeeded: true },
+    inheritedEventCount: 2,
+    events: shared3,
+  }
+  const child = {
+    id: 'child',
+    header: { id: 'child', createdAt: 300, isSeeded: true },
+    inheritedEventCount: 3,
+    events: [...shared3, makeUserEvent(3, 'own')],
+  }
+
+  // Highest inheritedEventCount (midFork: 2 < 3) beats roots (0 < 3).
+  assert.equal(inferParentId(child, [rootEarlyA, rootLate, midFork]), 'mid-fork')
+  // Same inheritedEventCount (0): earliest createdAt (100 < 200), then earliest id ('root-a' < 'root-b').
+  assert.equal(inferParentId(child, [rootLate, rootEarlyB, rootEarlyA]), 'root-a')
+})
+
+test('listSessionSummaries negatively caches unresolvable orphans until corpus changes or cache clears', async () => {
+  const orphanEvents = [makeUserEvent(0, 'lost parent q'), makeAssistantEvent(1, 'lost parent a')]
+  const otherEvents = [makeUserEvent(0, 'unrelated q'), makeAssistantEvent(1, 'unrelated a')]
+  const records = [
+    { header: { id: 'other', createdAt: 100, isSeeded: false } },
+    { header: { id: 'orphan', createdAt: 200, isSeeded: true } },
+  ]
+  const logs = {
+    other: { session: records[0].header, inheritedEventCount: 0, events: otherEvents },
+    orphan: {
+      session: records[1].header,
+      inheritedEventCount: 2,
+      events: [...orphanEvents, makeUserEvent(2, 'orphan own')],
+    },
+  }
+  let readCount = 0
+  const ctx = {
+    get(name) {
+      if (name !== 'sessionQuery') return undefined
+      return {
+        async listSessions() {
+          return [...records]
+        },
+        async readSession(id) {
+          readCount += 1
+          return logs[id]
+        },
+        async readTitleSnapshots(ids) {
+          return ids.map((id) => ({
+            sessionId: id,
+            status: 'fulfilled',
+            value: { session: logs[id].session, title: { title: id, source: { kind: 'user' } } },
+          }))
+        },
+      }
+    },
+  }
+
+  const first = await listSessionSummaries(ctx)
+  assert.equal(first.find((s) => s.id === 'orphan')?.parentSession, undefined)
+  assert.equal(first.find((s) => s.id === 'orphan')?.inheritedEventCount, 2)
+  assert.equal(readCount, 2)
+
+  // Second call on unchanged corpus must skip all candidate/orphan log reads.
+  const second = await listSessionSummaries(ctx)
+  assert.equal(second.find((s) => s.id === 'orphan')?.parentSession, undefined)
+  assert.equal(second.find((s) => s.id === 'orphan')?.inheritedEventCount, 2)
+  assert.equal(readCount, 2)
+
+  // Explicit cache clear triggers re-evaluation even without corpus changes.
+  clearInferenceCache(ctx)
+  await listSessionSummaries(ctx)
+  assert.equal(readCount, 4)
+
+  // Adding the real parent changes corpusStamp and resolves the orphan automatically.
+  const parentHeader = { id: 'real-parent', createdAt: 150, isSeeded: false }
+  records.push({ header: parentHeader })
+  logs['real-parent'] = { session: parentHeader, inheritedEventCount: 0, events: orphanEvents }
+  const third = await listSessionSummaries(ctx)
+  assert.equal(third.find((s) => s.id === 'orphan')?.parentSession, 'real-parent')
+  assert.ok(readCount > 4)
 })
 
 test('readSessionLog, readAuthoritativeTitle, listSessionSummaries, and getLineage integrate', async () => {

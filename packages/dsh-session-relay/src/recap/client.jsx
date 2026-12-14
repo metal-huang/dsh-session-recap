@@ -10,8 +10,12 @@ import { relativeTime } from '../shared/time.mjs'
 
 const { useState, useEffect, useCallback, useRef, useSyncExternalStore } = React
 
-const DEFAULT_IDLE_MS = 180_000
+const DEFAULT_IDLE_MINUTES = 3
+const MIN_IDLE_MS = 1000
 const IDLE_STORAGE_KEY = 'dsh-session-relay.idleMs'
+const POPUP_SELECTOR = '[role="menu"], [role="listbox"], [role="alertdialog"], [role="dialog"]'
+const DEFAULT_BACKDROP_Z = 1200
+const DOC_POS_FOLLOWING = 4
 const SAFE_HREF_RE = /^(?:https?:\/\/|mailto:)/i
 const INLINE_RE = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\s]+)\))/g
 
@@ -118,13 +122,21 @@ async function postJson(apiFetch, endpoint, payload, signal) {
   }
 }
 
-function readIdleMs() {
+function computeConfiguredIdleMs(autoRecapIdleMinutes) {
+  const minutes = Number(autoRecapIdleMinutes ?? DEFAULT_IDLE_MINUTES)
+  const safeMinutes = Number.isFinite(minutes) ? minutes : DEFAULT_IDLE_MINUTES
+  return Math.max(MIN_IDLE_MS, safeMinutes * 60_000)
+}
+
+function readIdleMs(autoRecapIdleMinutes) {
   try {
     const raw = globalThis.localStorage?.getItem(IDLE_STORAGE_KEY)
-    const parsed = Number(raw)
-    if (Number.isFinite(parsed) && parsed > 0) return parsed
+    if (raw !== null && raw !== undefined && raw !== '') {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed) && parsed > 0) return parsed
+    }
   } catch {}
-  return DEFAULT_IDLE_MS
+  return computeConfiguredIdleMs(autoRecapIdleMinutes)
 }
 
 function extractErrorMessage(res, fallback) {
@@ -333,9 +345,9 @@ function RecapIcon({ size = 16 }) {
 
 // ── Idle silent auto-recap hook (Decisions #4 & #5) ─────────────────────────
 
-function useIdleAutoRecap(sessionId, apiFetch, getLang) {
+function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes }) {
   useEffect(() => {
-    if (!sessionId) return undefined
+    if (!enabled || !sessionId) return undefined
     let timer = null
     let controller = null
     let disposed = false
@@ -369,7 +381,7 @@ function useIdleAutoRecap(sessionId, apiFetch, getLang) {
       timer = setTimeout(() => {
         timer = null
         void runSilentRecap()
-      }, readIdleMs())
+      }, readIdleMs(idleMinutes))
     }
 
     schedule()
@@ -382,7 +394,7 @@ function useIdleAutoRecap(sessionId, apiFetch, getLang) {
       controller?.abort()
       globalThis.removeEventListener?.('keydown', onActivity)
     }
-  }, [sessionId, apiFetch, getLang])
+  }, [enabled, sessionId, apiFetch, getLang, idleMinutes])
 }
 
 // ── Branch family links section (Decision #9) ───────────────────────────────
@@ -430,13 +442,66 @@ function BranchFamilySection({ meta, ctx, t }) {
 
 // ── Recap Modal Card (shell.overlay) ────────────────────────────────────────
 
+function isVisiblePopup(el) {
+  if (!el || typeof el.getClientRects !== 'function') return false
+  if (el.getClientRects().length === 0) return false
+  const style = globalThis.getComputedStyle?.(el)
+  if (!style) return true
+  return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
+}
+
+function findCommonAncestor(a, b) {
+  if (!a || !b) return null
+  const ancestors = new Set()
+  for (let node = a; node; node = node.parentElement) ancestors.add(node)
+  for (let node = b; node; node = node.parentElement) {
+    if (ancestors.has(node)) return node
+  }
+  return null
+}
+
+function getEffectiveZIndex(el, stopAncestor) {
+  let result = null
+  let curr = el
+  while (curr && curr !== stopAncestor && curr.nodeType === 1) {
+    const raw = globalThis.getComputedStyle?.(curr)?.zIndex
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isFinite(parsed)) result = parsed
+    curr = curr.parentElement
+  }
+  return result
+}
+
+function isAfterInDom(cardEl, el) {
+  if (!cardEl || typeof cardEl.compareDocumentPosition !== 'function') return false
+  const mask = globalThis.Node?.DOCUMENT_POSITION_FOLLOWING ?? DOC_POS_FOLLOWING
+  return Boolean(cardEl.compareDocumentPosition(el) & mask)
+}
+
+function isPopupAboveCard(el, cardEl) {
+  if (!isVisiblePopup(el)) return false
+  if (cardEl && cardEl.contains(el)) return true
+  const common = findCommonAncestor(cardEl, el)
+  const ownZ = (cardEl ? getEffectiveZIndex(cardEl, common) : null) ?? DEFAULT_BACKDROP_Z
+  const popupZ = getEffectiveZIndex(el, common)
+  if (popupZ === null) return false
+  if (popupZ > ownZ) return true
+  return popupZ === ownZ && isAfterInDom(cardEl, el)
+}
+
+function hasOverlayingPopup(cardEl) {
+  if (typeof document === 'undefined') return false
+  const popups = document.querySelectorAll(POPUP_SELECTOR)
+  for (const el of popups) {
+    if (el === cardEl || (cardEl && el.contains(cardEl))) continue
+    if (isPopupAboveCard(el, cardEl)) return true
+  }
+  return false
+}
+
 function shouldHandleEscape(event, cardEl) {
   if (event.key !== 'Escape' || event.defaultPrevented) return false
-  if (typeof document === 'undefined') return true
-  const dialogs = document.querySelectorAll('[role="dialog"], [role="menu"]')
-  if (dialogs.length === 0) return true
-  const top = dialogs[dialogs.length - 1]
-  return !cardEl || top === cardEl
+  return !hasOverlayingPopup(cardEl)
 }
 
 function useRecapModalData(sessionId, { apiFetch, getLang, t }) {
@@ -688,7 +753,14 @@ function useCloseMenu(useMenuOpenState) {
 /**
  * Mount Recap client slots (`conversation.input.right`, `sidebar.workspaces.session.menu.item`, `shell.overlay`).
  * @param {any} ctx
- * @param {{ t?: Function, lang?: string, getLang?: Function, apiFetch?: Function }} [options]
+ * @param {{
+ *   t?: Function,
+ *   lang?: string,
+ *   getLang?: Function,
+ *   apiFetch?: Function,
+ *   autoRecap?: boolean,
+ *   autoRecapIdleMinutes?: number,
+ * }} [options]
  */
 export function applyRecapClient(ctx, options = {}) {
   const slots = ctx?.slots
@@ -698,10 +770,17 @@ export function applyRecapClient(ctx, options = {}) {
   const getLang =
     typeof options.getLang === 'function' ? options.getLang : () => options.lang || 'zh'
   const apiFetch = options.apiFetch
+  const autoRecap = options.autoRecap !== false
+  const autoRecapIdleMinutes = options.autoRecapIdleMinutes ?? DEFAULT_IDLE_MINUTES
 
   function RecapButton({ sessionId }) {
     const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
-    useIdleAutoRecap(sessionId, apiFetch, getLang)
+    useIdleAutoRecap(sessionId, {
+      apiFetch,
+      getLang,
+      enabled: autoRecap,
+      idleMinutes: autoRecapIdleMinutes,
+    })
     const hasDot = Boolean(sessionId && snap.readyDots[sessionId])
     const label = hasDot ? t('recap.buttonReadyTitle') : t('recap.buttonTitle')
 

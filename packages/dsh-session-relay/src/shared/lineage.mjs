@@ -9,6 +9,7 @@
  */
 
 const DEFAULT_CONCURRENCY = 6
+const NEGATIVE_INFERENCE_CACHE = new WeakMap()
 
 /**
  * 计算单条事件的稳定签名。
@@ -67,21 +68,49 @@ export function matchesPrefix(parentEvents, fp) {
 }
 
 /**
- * 比较候选父会话优先级：优先选 `createdAt` 更大的直接祖先，同时间按字典序较早的 id 决胜。
+ * 读取快照创建时间。
+ * @param {any} snap
+ * @param {number} [fallback=0]
+ * @returns {number}
+ */
+function createdAtOf(snap, fallback = 0) {
+  const header = snap && snap.header
+  return header && typeof header.createdAt === 'number' ? header.createdAt : fallback
+}
+
+/**
+ * 读取快照继承事件数。
+ * @param {any} snap
+ * @returns {number}
+ */
+function inheritedCountOf(snap) {
+  return snap && typeof snap.inheritedEventCount === 'number' ? snap.inheritedEventCount : 0
+}
+
+/**
+ * 比较候选父会话优先级：
+ * 1. 优先选 `inheritedEventCount` 更大的直接祖先（在切点前实际贡献了更近的自有事件）；
+ * 2. 同 `inheritedEventCount` 时选 `createdAt` 更早者；
+ * 3. 同时间按字典序较早的 id 决胜。
+ *
  * @param {any} candidate
  * @param {any} currentBest
  * @returns {boolean}
  */
 function isBetterParent(candidate, currentBest) {
   if (!currentBest) return true
-  const candTime = candidate.header?.createdAt ?? 0
-  const bestTime = currentBest.header?.createdAt ?? 0
-  if (candTime !== bestTime) return candTime > bestTime
+  const candInherited = inheritedCountOf(candidate)
+  const bestInherited = inheritedCountOf(currentBest)
+  if (candInherited !== bestInherited) return candInherited > bestInherited
+  const candTime = createdAtOf(candidate, 0)
+  const bestTime = createdAtOf(currentBest, 0)
+  if (candTime !== bestTime) return candTime < bestTime
   return String(candidate.id) < String(currentBest.id)
 }
 
 /**
  * 判断候选快照是否可作为目标快照的父会话。
+ * 候选必须满足 `inheritedEventCount < target.inheritedEventCount`（同切点兄弟不包含切点自有事件，排除）。
  * @param {any} candidate
  * @param {any} targetSnap
  * @param {{ count: number, first: string, cut: string }} fp
@@ -89,10 +118,9 @@ function isBetterParent(candidate, currentBest) {
  */
 function isCandidateParent(candidate, targetSnap, fp) {
   if (!candidate || candidate.id === targetSnap.id) return false
-  if (candidate.header?.origin === 'subagent') return false
-  const candCreated = candidate.header?.createdAt ?? 0
-  const targetCreated = targetSnap.header?.createdAt ?? Infinity
-  if (candCreated > targetCreated) return false
+  if (candidate.header && candidate.header.origin === 'subagent') return false
+  if (inheritedCountOf(candidate) >= fp.count) return false
+  if (createdAtOf(candidate, 0) > createdAtOf(targetSnap, Infinity)) return false
   return matchesPrefix(candidate.events, fp)
 }
 
@@ -367,34 +395,124 @@ async function batchReadTitles(ctx, ids) {
 }
 
 /**
+ * 基于当前非 subagent 会话集合计算轻量语料指纹（数量 + 最大时间戳 + 排序 id 哈希）。
+ * @param {Array<{ id: string, createdAt: number }>} summaries
+ * @returns {string}
+ */
+function computeCorpusStamp(summaries) {
+  const keys = summaries.map((s) => `${s.id}:${s.createdAt}`).sort()
+  let maxCreatedAt = 0
+  for (const s of summaries) {
+    if (s.createdAt > maxCreatedAt) maxCreatedAt = s.createdAt
+  }
+  let hash = 2166136261
+  for (const key of keys) {
+    for (let i = 0; i < key.length; i += 1) {
+      hash ^= key.charCodeAt(i)
+      hash = Math.imul(hash, 16777619)
+    }
+  }
+  return `${summaries.length}:${maxCreatedAt}:${(hash >>> 0).toString(16)}`
+}
+
+/**
+ * 获取或初始化指定 ctx 的负向推断缓存。
+ * @param {any} ctx
+ * @returns {Map<string, { stamp: string, inheritedEventCount: number }> | undefined}
+ */
+function getNegativeCache(ctx) {
+  if (!ctx || typeof ctx !== 'object') return undefined
+  let cache = NEGATIVE_INFERENCE_CACHE.get(ctx)
+  if (!cache) {
+    cache = new Map()
+    NEGATIVE_INFERENCE_CACHE.set(ctx, cache)
+  }
+  return cache
+}
+
+/**
+ * 清除指定 ctx 的孤儿 fork 负向推断缓存。
+ * @param {any} ctx Host context
+ */
+export function clearInferenceCache(ctx) {
+  if (ctx && typeof ctx === 'object') {
+    NEGATIVE_INFERENCE_CACHE.delete(ctx)
+  }
+}
+
+/**
+ * 筛选需要本轮执行父会话推断的 seeded 会话，跳过在当前语料指纹下已确认不可解析的孤儿。
+ * @param {Array<any>} summaries
+ * @param {Map<string, { stamp: string, inheritedEventCount: number }> | undefined} negCache
+ * @param {string} stamp
+ * @returns {Array<any>}
+ */
+function filterInferenceTargets(summaries, negCache, stamp) {
+  const targets = []
+  for (const item of summaries) {
+    if (!item.isSeeded || item.parentSession) continue
+    const cached = negCache ? negCache.get(item.id) : undefined
+    if (cached && cached.stamp === stamp) {
+      if (item.inheritedEventCount === 0 && cached.inheritedEventCount > 0) {
+        item.inheritedEventCount = cached.inheritedEventCount
+      }
+      continue
+    }
+    targets.push(item)
+  }
+  return targets
+}
+
+/**
+ * 将推断出的父会话写回摘要，并将当前语料下仍无法解析的孤儿写入负向缓存。
+ * @param {Array<any>} targets
+ * @param {Array<any>} snaps
+ * @param {Map<string, { stamp: string, inheritedEventCount: number }> | undefined} negCache
+ * @param {string} stamp
+ */
+function applyInferredParents(targets, snaps, negCache, stamp) {
+  const snapById = new Map(snaps.map((snap) => [snap.id, snap]))
+  for (const item of targets) {
+    const snap = snapById.get(item.id)
+    const inherited = snap ? snap.inheritedEventCount : item.inheritedEventCount
+    if (snap) item.inheritedEventCount = inherited
+    const parentId = snap ? inferParentId(snap, snaps) : undefined
+    if (parentId) {
+      item.parentSession = parentId
+      if (negCache) negCache.delete(item.id)
+    } else if (negCache) {
+      negCache.set(item.id, { stamp, inheritedEventCount: inherited })
+    }
+  }
+}
+
+/**
  * 为缺失 `parentSession` 的 seeded 会话按需读取日志并推断直接父会话。
+ * 同一语料指纹下已判定无法解析的孤儿 fork 直接命中负向缓存，避免重复全量扫描。
  * @param {any} ctx
  * @param {Array<any>} summaries
  * @returns {Promise<void>}
  */
 async function recoverMissingParents(ctx, summaries) {
-  const needInference = summaries.filter((s) => s.isSeeded && !s.parentSession)
+  if (!summaries.some((s) => s.isSeeded && !s.parentSession)) return
+
+  const stamp = computeCorpusStamp(summaries)
+  const negCache = getNegativeCache(ctx)
+  const needInference = filterInferenceTargets(summaries, negCache, stamp)
   if (needInference.length === 0) return
 
   let maxTargetTime = 0
+  const targetIds = new Set()
   for (const item of needInference) {
+    targetIds.add(item.id)
     if (item.createdAt > maxTargetTime) maxTargetTime = item.createdAt
   }
-  const toRead = summaries.filter(
-    (s) => (s.isSeeded && !s.parentSession) || s.createdAt <= maxTargetTime,
-  )
+  const toRead = summaries.filter((s) => targetIds.has(s.id) || s.createdAt <= maxTargetTime)
   const snaps = (
     await mapWithLimit(toRead, DEFAULT_CONCURRENCY, (s) => readSessionLog(ctx, s.id))
   ).filter(Boolean)
 
-  const snapById = new Map(snaps.map((snap) => [snap.id, snap]))
-  for (const item of needInference) {
-    const snap = snapById.get(item.id)
-    if (!snap) continue
-    item.inheritedEventCount = snap.inheritedEventCount
-    const parentId = inferParentId(snap, snaps)
-    if (parentId) item.parentSession = parentId
-  }
+  applyInferredParents(needInference, snaps, negCache, stamp)
 }
 
 /**

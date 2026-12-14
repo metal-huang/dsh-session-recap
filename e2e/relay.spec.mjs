@@ -40,10 +40,20 @@ export default async function relayE2e({ page, h, expect }) {
     .isDisabled()
   expect(regenDisabled === true, '刚生成完无新动态时「重新生成」按钮应置灰')
 
-  // 3. Esc 键关闭卡片
+  // 3. 隐藏的 [role="menu"] 不得拦截 Esc，按 Esc 必须能关闭回顾卡片
+  await page.evaluate(() => {
+    const ghost = document.createElement('div')
+    ghost.setAttribute('role', 'menu')
+    ghost.setAttribute('data-dsh-relay-test-ghost-menu', 'true')
+    ghost.style.display = 'none'
+    document.body.appendChild(ghost)
+  })
   await page.keyboard.press('Escape')
   await page.waitForTimeout(300)
-  expect((await card.count()) === 0, '按 Esc 应关闭回顾卡片')
+  expect((await card.count()) === 0, '存在隐藏 [role="menu"] 时按 Esc 仍应关闭回顾卡片')
+  await page.evaluate(() => {
+    document.querySelector('[data-dsh-relay-test-ghost-menu]')?.remove()
+  })
 
   // 4. 在侧栏找到该会话行，打开「…」菜单，验证「回顾会话」入口并测试 Fork
   const sessionRow = page.locator('[data-row-key^="session:"]').first()
@@ -74,20 +84,19 @@ export default async function relayE2e({ page, h, expect }) {
   await page.waitForTimeout(400)
 
   const menuRecap = page.locator('[data-dsh-relay-menu-recap]').first()
-  const menuRecapCount = await menuRecap.count()
+  await menuRecap.waitFor({ state: 'visible', timeout: 10_000 })
   await h.shot('sidebar-menu')
-  if (menuRecapCount > 0) {
-    await menuRecap.click()
-    await card.waitFor({ state: 'visible', timeout: 10_000 })
-    await page.waitForTimeout(300)
-    // 命中缓存立即展示旧卡片
-    const cardText = await card.innerText()
-    expect(cardText.includes('在做什么'), '从侧栏菜单打开应立即显示已保存回顾')
-    await page.keyboard.press('Escape')
-    await page.waitForTimeout(300)
-  }
+  await menuRecap.click()
+  await card.waitFor({ state: 'visible', timeout: 10_000 })
+  await page.waitForTimeout(300)
+  // 命中缓存立即展示旧卡片
+  const cardText = await card.innerText()
+  expect(cardText.includes('在做什么'), '从侧栏菜单打开应立即显示已保存回顾')
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(300)
+  expect((await card.count()) === 0, '从菜单打开的回顾卡片按 Esc 应关闭')
 
-  // 5. 触发真实 DSH Fork（打开同一菜单点 Fork/分叉）并验证分叉树 + 2 条消息自动起名
+  // 5. 触发真实 DSH Fork（打开同一菜单点 Fork/分叉）并验证分叉嵌套、折叠/展开与 2 条消息自动起名
   await sessionRow.hover()
   await page.waitForTimeout(300)
   for (let i = (await rowButtons.count()) - 1; i >= 0; i -= 1) {
@@ -106,53 +115,65 @@ export default async function relayE2e({ page, h, expect }) {
     .locator('[role="menuitem"]')
     .filter({ hasText: /分支|分叉|Fork/i })
     .first()
-  if ((await forkItem.count()) > 0) {
-    await forkItem.click()
-    await page.waitForTimeout(1500)
+  await forkItem.waitFor({ state: 'visible', timeout: 10_000 })
+  await forkItem.click()
+  await page.waitForTimeout(1500)
 
-    // 切到新 fork 会话（若未自动切过去则点最新一行）
-    const rowsAfterFork = page.locator('[data-row-key^="session:"]')
-    const rowCount = await rowsAfterFork.count()
-    expect(rowCount >= 2, `Fork 后会话列表应至少有 2 条会话，实际 ${rowCount}`)
+  const rowsAfterFork = page.locator('[data-row-key^="session:"]')
+  const rowCount = await rowsAfterFork.count()
+  expect(rowCount >= 2, `Fork 后会话列表应至少有 2 条会话，实际 ${rowCount}`)
 
-    // 点选新 fork 行并发送 2 条分支自身消息触发自动起名
-    const forkRow = rowsAfterFork.first()
-    const initialForkTitle = (await forkRow.innerText()).trim()
-    await forkRow.click()
-    await page.waitForTimeout(500)
-    await h.typeDraft(page, '这条分支专门重构支付网关的指数退避逻辑')
-    await page.keyboard.press('Enter')
-    await page.waitForTimeout(2000)
-    await h.typeDraft(page, '顺便把超时重试的单元测试补齐')
-    await page.keyboard.press('Enter')
-    // 等待自动起名触发并回写标题（不再带 (1) 后缀）
-    await page.waitForFunction(
-      (before) => {
-        const rows = [...document.querySelectorAll('[data-row-key^="session:"]')]
-        return rows.some((r) => {
-          const text = r.textContent ?? ''
-          return text.includes('在做什么') && !text.includes('(1)') && text.trim() !== before
-        })
-      },
-      initialForkTitle,
-      { timeout: 15_000 },
-    )
-    await page.waitForTimeout(400)
-    await h.shot('fork-after-two-msgs')
+  // 验证侧栏父子嵌套与折叠/展开按钮
+  const childRow = page.locator('[data-row-key^="session:"][data-dsh-relay-child="true"]').first()
+  await childRow.waitFor({ state: 'visible', timeout: 15_000 })
+  const toggleBtn = page.locator('[data-dsh-relay-toggle]').first()
+  await toggleBtn.waitFor({ state: 'visible', timeout: 10_000 })
+  expect((await toggleBtn.getAttribute('aria-expanded')) === 'true', '初始分叉节点应处于展开状态')
 
-    // 点开 fork 会话的回顾卡片，验证包含分支关系与可点击跳转按钮
-    await recapBtn.click()
-    await card.waitFor({ state: 'visible', timeout: 15_000 })
-    await page.waitForTimeout(1500)
-    await h.shot('fork-recap-card')
+  await toggleBtn.click()
+  await childRow.waitFor({ state: 'hidden', timeout: 5_000 })
+  expect((await toggleBtn.getAttribute('aria-expanded')) === 'false', '点击折叠按钮后子分支应隐藏')
 
-    // 点击父会话跳转按钮应关闭卡片并切回父会话
-    const jumpBtn = card.locator('[data-dsh-relay-jump]').first()
-    expect((await jumpBtn.count()) > 0, 'fork 回顾卡片应包含可点击的父会话跳转按钮')
-    await jumpBtn.click()
-    await page.waitForTimeout(400)
-    expect((await card.count()) === 0, '点击父会话跳转后回顾卡片应自动关闭')
-  }
+  await toggleBtn.click()
+  await childRow.waitFor({ state: 'visible', timeout: 5_000 })
+  expect((await toggleBtn.getAttribute('aria-expanded')) === 'true', '再次点击后子分支应重新展开')
+
+  // 点选子分支行并发送 2 条分支自身消息触发自动起名
+  const initialForkTitle = (await childRow.innerText()).trim()
+  await childRow.click()
+  await page.waitForTimeout(500)
+  await h.typeDraft(page, '这条分支专门重构支付网关的指数退避逻辑')
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(2000)
+  await h.typeDraft(page, '顺便把超时重试的单元测试补齐')
+  await page.keyboard.press('Enter')
+  // 等待自动起名触发并回写标题（不再带 (1) 后缀）
+  await page.waitForFunction(
+    (before) => {
+      const child = document.querySelector(
+        '[data-row-key^="session:"][data-dsh-relay-child="true"]',
+      )
+      const text = child?.textContent ?? ''
+      return text.includes('在做什么') && !text.includes('(1)') && text.trim() !== before
+    },
+    initialForkTitle,
+    { timeout: 15_000 },
+  )
+  await page.waitForTimeout(400)
+  await h.shot('fork-after-two-msgs')
+
+  // 点开 fork 会话的回顾卡片，验证包含分支关系与可点击跳转按钮
+  await recapBtn.click()
+  await card.waitFor({ state: 'visible', timeout: 15_000 })
+  await page.waitForTimeout(1500)
+  await h.shot('fork-recap-card')
+
+  // 点击父会话跳转按钮应关闭卡片并切回父会话
+  const jumpBtn = card.locator('[data-dsh-relay-jump]').first()
+  expect((await jumpBtn.count()) > 0, 'fork 回顾卡片应包含可点击的父会话跳转按钮')
+  await jumpBtn.click()
+  await page.waitForTimeout(400)
+  expect((await card.count()) === 0, '点击父会话跳转后回顾卡片应自动关闭')
 
   const fatal = consoleErrors.filter((e) => !e.includes('favicon') && !e.includes('ResizeObserver'))
   expect(fatal.length === 0, `不应有前端控制台报错，实际: ${fatal.join(' | ')}`)
