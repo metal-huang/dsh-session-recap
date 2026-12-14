@@ -18,7 +18,7 @@
 
 import { posix } from 'node:path'
 
-const PKG = 'packages/dsh-session-relay'
+const PKG = 'packages/dsh-session-recap'
 
 /** Allowed local targets per layer. Anything absent from a layer's set is banned. */
 const ALLOWED = {

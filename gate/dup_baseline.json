@@ -5,10 +5,10 @@
   "tool_version": "5",
   "scan_args": [
     "jscpd",
-    "packages/dsh-session-relay/src",
+    "packages/dsh-session-recap/src",
     "gate",
     "test",
-    "packages/dsh-session-relay/index.js",
+    "packages/dsh-session-recap/index.js",
     "--min-tokens",
     "50"
   ]

@@ -7,7 +7,7 @@ import {
   countUserMessagesAfterFork,
   splitInheritedAndOwn,
   foldEvents,
-} from '../packages/dsh-session-relay/src/shared/extract.mjs'
+} from '../packages/dsh-session-recap/src/shared/extract.mjs'
 import {
   isOrdinaryFork,
   prefixFingerprint,
@@ -21,7 +21,7 @@ import {
   findParent,
   findSiblings,
   getLineage,
-} from '../packages/dsh-session-relay/src/shared/lineage.mjs'
+} from '../packages/dsh-session-recap/src/shared/lineage.mjs'
 import {
   MAX_REQUEST_BYTES,
   readBoundedJson,
@@ -30,9 +30,9 @@ import {
   registerStreamingRoute,
   resolveLlmRoute,
   streamLlmText,
-  openRelayStore,
-} from '../packages/dsh-session-relay/src/shared/host_utils.mjs'
-import { relativeTime } from '../packages/dsh-session-relay/src/shared/time.mjs'
+  openRecapStore,
+} from '../packages/dsh-session-recap/src/shared/host_utils.mjs'
+import { relativeTime } from '../packages/dsh-session-recap/src/shared/time.mjs'
 
 function makeUserEvent(seq, text, source = { kind: 'user' }, time = 1000 + seq) {
   return {
@@ -680,7 +680,7 @@ test('registerStreamingRoute mounts POST streaming route, wraps errors to 500, a
 
   registerStreamingRoute(
     host,
-    '/api/session-relay/test',
+    '/api/session-recap/test',
     async (req) => {
       if (req.url.endsWith('/boom')) throw new Error('boom failed')
       return jsonResponse({ ok: true })
@@ -689,7 +689,7 @@ test('registerStreamingRoute mounts POST streaming route, wraps errors to 500, a
   )
 
   assert.equal(registered.length, 1)
-  assert.equal(registered[0].path, '/api/session-relay/test')
+  assert.equal(registered[0].path, '/api/session-recap/test')
   assert.deepEqual(registered[0].methods, ['POST'])
   assert.equal(registered[0].requestBody, 'streaming')
 
@@ -716,9 +716,9 @@ test('registerStreamingRoute mounts POST streaming route, wraps errors to 500, a
       cb(host)
     },
   }
-  registerStreamingRoute(injectedCtx, '/api/session-relay/injected', () => jsonResponse({ ok: 1 }))
+  registerStreamingRoute(injectedCtx, '/api/session-recap/injected', () => jsonResponse({ ok: 1 }))
   assert.equal(registered.length, 2)
-  assert.equal(cleanups[1].label, 'session-relay: POST /api/session-relay/injected')
+  assert.equal(cleanups[1].label, 'session-recap: POST /api/session-recap/injected')
 })
 
 test('resolveLlmRoute follows config -> header -> projection -> default precedence', () => {
@@ -818,8 +818,8 @@ test('streamLlmText assembles text-delta, retries on UNSUPPORTED_REASONING_EFFOR
   )
 })
 
-test('openRelayStore falls back to in-memory Maps and roundtrips through mock KvUnit', async () => {
-  const memStore = openRelayStore({})
+test('openRecapStore falls back to in-memory Maps and roundtrips through mock KvUnit', async () => {
+  const memStore = openRecapStore({})
   await memStore.ready
   await memStore.put('recaps', 's1', { markdown: 'hi' })
   assert.deepEqual(memStore.get('recaps', 's1'), { markdown: 'hi' })
@@ -833,12 +833,12 @@ test('openRelayStore falls back to in-memory Maps and roundtrips through mock Kv
     recaps: { old: { markdown: 'from disk' } },
     titles: { old: { title: 'kept' } },
   })
-  const store1 = openRelayStore(harness.ctx, 'session_relay')
+  const store1 = openRecapStore(harness.ctx, 'session_recap')
   // Synchronous write before ready resolves must not be clobbered by loadAll.
   store1.put('titles', 'old', { title: 'override' })
   await store1.ready
   assert.deepEqual(harness.getDescriptor(), {
-    name: 'session_relay',
+    name: 'session_recap',
     version: 1,
     tables: ['recaps', 'titles', 'lineage'],
     hasGlobal: false,
@@ -856,7 +856,7 @@ test('openRelayStore falls back to in-memory Maps and roundtrips through mock Kv
   await store1.close()
   assert.equal(harness.getClosedCount(), 1)
 
-  const store2 = openRelayStore(harness.ctx, 'session_relay')
+  const store2 = openRecapStore(harness.ctx, 'session_recap')
   await store2.ready
   assert.equal(store2.get('recaps', 'old'), undefined)
   assert.deepEqual(store2.get('recaps', 's2'), { markdown: 'persisted' })

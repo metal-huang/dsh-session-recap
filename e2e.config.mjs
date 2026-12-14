@@ -1,6 +1,6 @@
 export default {
-  plugin: 'packages/dsh-session-relay',
-  spec: 'e2e/relay.spec.mjs',
+  plugin: 'packages/dsh-session-recap',
+  spec: 'e2e/recap.spec.mjs',
   out: '.tmp/e2e',
   channel: 'msedge',
   mock: {

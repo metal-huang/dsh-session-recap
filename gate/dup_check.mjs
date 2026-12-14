@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { heading, readBaseline, ROOT, SCAN_ROOTS } from './lib.mjs'
 
 const BASELINE_FILE = join(ROOT, 'gate', 'dup_baseline.json')
-const SCAN_PATHS = [...SCAN_ROOTS, 'packages/dsh-session-relay/index.js']
+const SCAN_PATHS = [...SCAN_ROOTS, 'packages/dsh-session-recap/index.js']
 const MIN_TOKENS = '50'
 
 const baseline = readBaseline(BASELINE_FILE)

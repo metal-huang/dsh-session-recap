@@ -1,9 +1,57 @@
-# 会话接力（dsh-session-relay）
+# dsh-session-recap
 
-一个 DeepSeek Harness（DSH）插件，帮人**看懂已有的会话**：
+[中文文档](./README.zh-CN.md)
 
-- **回顾**：一键总结任意会话「在做什么 / 最近进展 / 未完成事项」，在独立卡片里展示，不写进会话；
-- **分叉可见**：会话列表里能看出谁是 fork、从谁分出、兄弟分支有谁（DSH 目前完全没有这层）；
-- **分支起名**：fork 分支按自己的内容自动起能区分的名字，代替「(fork)」「(fork 2)」式的编号。
+Fork-aware session recap, sidebar fork tree nesting, and branch auto-naming for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).
 
-详细设计与交接信息见 [docs/handover.md](docs/handover.md)。
+## Features
+
+- **Read-only Session Recap**: Summarize any session into a structured Markdown overlay card (*What it's doing / Recent progress / Open items*) without appending anything to the conversation log. Supports both the composer action button and the sidebar `...` session menu, caches results durably per DSH profile, tracks new-event freshness, and optionally runs a quiet background recap after idle minutes.
+- **Fork-Aware Context & Branch Family**: Separates a forked branch's own progress from inherited parent history at `inheritedEventCount`, lists clickable links to the parent session and sibling branches inside the recap card, and skips subagent sessions automatically.
+- **Sidebar Fork Tree Nesting**: Nests ordinary forked sessions directly beneath their parent with clean elbow connectors, expand/collapse toggles, hover lineage hints, and orphan fork indicators (`⑂`) when a parent is archived or not listed.
+- **Branch Auto-Naming**: Automatically names forked branches after their own content once they accumulate enough branch-specific user messages (default: 2), replacing generic `(1)` / `(fork)` suffixes while strictly preserving manually pinned user titles.
+
+## Install
+
+Install from npm inside DeepSeek Harness Plugins Manager, or via CLI:
+
+```bash
+npm install dsh-session-recap
+```
+
+## Configuration
+
+All options live under `cordis.patch.yml` (`id: session-recap`):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `features.fork` | `true` | Enable sidebar fork nesting, lineage capture, and branch auto-naming |
+| `features.recap` | `true` | Enable composer/menu recap entries and overlay recap cards |
+| `maxTranscriptChars` | `60000` | Character budget sent to the model per recap |
+| `maxEventChars` | `1500` | Per-message excerpt budget |
+| `maxSiblings` | `5` | Max sibling branches compared in a fork recap |
+| `maxOutputTokens` | `4096` | Model output token cap |
+| `language` | `"auto"` | Output language: `auto`, `zh`, or `en` |
+| `model` | `null` | Explicit `{ provider, model }` route, or `null` to follow session/default model |
+| `autoRecap` | `true` | Quiet background recap when the open session stays idle |
+| `autoRecapIdleMinutes` | `3` | Idle minutes before background recap triggers |
+| `autoRename` | `true` | Auto-rename forked branches once they diverge |
+| `autoRenameUserMessages` | `2` | Branch-own user messages required before auto-renaming |
+| `autoRenameMaxChars` | `16` | Character cap for generated branch names |
+
+## Notes on DSH v4 Fork Lineage
+
+DSH v4 ordinary forks omit `header.parentSession` on disk. While `dsh-session-recap` is loaded, it records exact parent-child lineage and DSH `increaseTitle` provenance when forks are created through the UI (`POST /api/session-recap/fork-meta`), including nested empty-parent forks. For pre-existing forks created before the plugin was installed, lineage falls back to inherited event-prefix matching.
+
+## Development
+
+```bash
+npm install
+npm run check:full
+npm run e2e:api
+npm run e2e
+```
+
+## License
+
+[MIT](./LICENSE)

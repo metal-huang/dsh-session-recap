@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PLUGIN_DIR, ROOT } from '../gate/lib.mjs'
 
-const ID = '@local/dsh-session-relay'
+const ID = 'dsh-session-recap'
 
 /**
  * Build the artifact to a scratch path.
@@ -26,7 +26,7 @@ function buildTo(out) {
   execFileSync(process.execPath, ['build.mjs', out], { cwd: PLUGIN_DIR, stdio: 'pipe' })
 }
 
-const dir = mkdtempSync(join(tmpdir(), 'relay-artifact-'))
+const dir = mkdtempSync(join(tmpdir(), 'recap-artifact-'))
 const first = join(dir, 'first.js')
 const second = join(dir, 'second.js')
 buildTo(first)
@@ -54,7 +54,7 @@ test('the artifact exports the plugin surface the loader calls', () => {
 test('the artifact is not tracked by git', () => {
   let tracked = true
   try {
-    execFileSync('git', ['ls-files', '--error-unmatch', 'packages/dsh-session-relay/client.js'], {
+    execFileSync('git', ['ls-files', '--error-unmatch', 'packages/dsh-session-recap/client.js'], {
       cwd: ROOT,
       stdio: 'pipe',
     })

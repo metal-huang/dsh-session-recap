@@ -127,4 +127,17 @@ try {
   ])
 }
 
+// ---- 6. privacy & lockfile hygiene ---------------------------------------
+try {
+  execFileSync(process.execPath, [join(ROOT, 'gate', 'privacy_check.mjs'), '--staged'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  })
+} catch (error) {
+  fail('privacy gate detected local/private material', [
+    `${error.stdout ?? ''}${error.stderr ?? ''}`.trim(),
+  ])
+}
+
 console.log('\npre-commit passed')

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 export const GATE_DIR = join(ROOT, 'gate')
 export const REPORTS_DIR = join(GATE_DIR, 'reports')
-export const PLUGIN_NAME = 'dsh-session-relay'
+export const PLUGIN_NAME = 'dsh-session-recap'
 export const PLUGIN_DIR = join(ROOT, 'packages', PLUGIN_NAME)
 
 /** Path relative to the repo root, with forward slashes for stable baselines. */
@@ -71,7 +71,7 @@ export function walk(relativeDir) {
 }
 
 /** Directories the format, duplication and import gates walk, in order. */
-export const SCAN_ROOTS = ['packages/dsh-session-relay/src', 'gate', 'test']
+export const SCAN_ROOTS = ['packages/dsh-session-recap/src', 'gate', 'test']
 
 /** Single files the same gates include alongside the roots. */
 export const SCAN_FILES = [`packages/${PLUGIN_NAME}/index.js`, `packages/${PLUGIN_NAME}/build.mjs`]

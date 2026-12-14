@@ -1,0 +1,66 @@
+{
+  "name": "dsh-session-recap",
+  "version": "0.1.0",
+  "description": "Fork-aware session recap, sidebar fork tree nesting, and branch auto-naming for DeepSeek Harness.",
+  "license": "MIT",
+  "type": "module",
+  "author": "Metal Heart",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "session",
+    "recap",
+    "fork",
+    "branch"
+  ],
+  "homepage": "https://github.com/metal-huang/dsh-session-recap#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metal-huang/dsh-session-recap.git"
+  },
+  "bugs": {
+    "url": "https://github.com/metal-huang/dsh-session-recap/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "/README.md",
+    "/LICENSE",
+    "/index.js",
+    "/client.js",
+    "/cordis.patch.yml",
+    "/locale/*.json",
+    "/icon.svg",
+    "/src/shared/*.mjs",
+    "/src/fork/rename.mjs",
+    "/src/recap/host.mjs"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "prepare": "node build.mjs"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

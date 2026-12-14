@@ -17,7 +17,7 @@ import { ROOT } from '../gate/lib.mjs'
  * @returns whether it passed, plus stderr when it did not.
  */
 function check(subject) {
-  const dir = mkdtempSync(join(tmpdir(), 'relay-commit-'))
+  const dir = mkdtempSync(join(tmpdir(), 'recap-commit-'))
   const file = join(dir, 'msg')
   writeFileSync(file, `${subject}\n`)
   try {

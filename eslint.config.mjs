@@ -5,10 +5,9 @@
  * `error` (the pre-commit hook blocks on them), while complexity and size
  * rules stay at `warn` and are counted against gate/lint_baseline.json.
  *
- * Two environments live here. Everything under the package's src tree is
- * bundled into the browser artifact and runs in the page, so Node globals
- * there are a real bug. The Host half, the build script and the gate scripts
- * run in Node.
+ * Two environments live here. Client `.js` files under `src/` are bundled into
+ * the browser artifact (`client.js`), while Host `.mjs` modules, `index.js`,
+ * `build.mjs`, `gate/`, and `test/` run in Node.
  */
 
 import js from '@eslint/js'
@@ -21,21 +20,14 @@ export default [
       '**/node_modules/**',
       // Built browser artifact: generated from src/client.js by build.mjs.
       'packages/*/client.js',
-      // Early draft kept for reference; it is rewritten into the package, not
-      // maintained in place. See AGENTS.md.
-      'draft/**',
-      // Third-party sources kept only as a reference library. The lint gate runs
-      // `lintFiles(['.'])`, the one gate that would otherwise sweep them in and
-      // blow up the warning baseline.
+      // Third-party read-only sources kept locally; never linted.
       '.reference/**',
-      // Scratch space for one-off probes; not part of the project.
+      // Scratch space for one-off probes and E2E runs.
       '.tmp/**',
       '.release/**',
-      // Each worktree manages its own contents.
       '.agents/worktrees/**',
       'gate/reports/**',
       'coverage/**',
-      'docs/**',
     ],
   },
 
@@ -49,7 +41,7 @@ export default [
     },
   },
 
-  // Host-side .mjs modules (fork/rename, recap/host) run in Node, not browser.
+  // Host-side .mjs modules run in Node, not browser.
   {
     files: [
       'packages/*/src/fork/**/*.mjs',
@@ -63,7 +55,7 @@ export default [
     },
   },
 
-  // Host half, build script and gate scripts run in Node.
+  // Host entry, build script, gate scripts, and tests run in Node.
   {
     files: ['packages/*/index.js', 'packages/*/build.mjs', 'gate/**/*.mjs', 'test/**/*.js'],
     languageOptions: {
@@ -75,8 +67,7 @@ export default [
 
   js.configs.recommended,
 
-  // `catch {}` is deliberate throughout: every empty catch is a best-effort
-  // cleanup or an optional-service probe whose failure must not break loading.
+  // `catch {}` is deliberate for best-effort cleanup and optional-service probes.
   {
     rules: {
       'no-empty': ['error', { allowEmptyCatch: true }],
@@ -87,6 +78,7 @@ export default [
   {
     files: [
       'packages/*/src/**/*.js',
+      'packages/*/src/**/*.mjs',
       'packages/*/index.js',
       'packages/*/build.mjs',
       'gate/**/*.mjs',
@@ -98,6 +90,60 @@ export default [
       'max-lines-per-function': ['warn', { max: 150, skipBlankLines: true, skipComments: true }],
       'max-params': ['warn', 4],
       'no-unused-vars': ['warn', { argsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
+    },
+  },
+
+  // Host guardrails: prevent DSH 0.2.2/0.2.3+ runtime & auth regressions.
+  {
+    files: [
+      'packages/*/index.js',
+      'packages/*/src/fork/**/*.mjs',
+      'packages/*/src/recap/host.mjs',
+      'packages/*/src/shared/**/*.mjs',
+    ],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'MemberExpression[property.name="webServer"], Literal[value="webServer"]',
+          message:
+            "Use ctx.connection.fetch.register({ path: '/api/...', requestBody: 'streaming', ... }) instead of ctx.webServer.",
+        },
+        {
+          selector: 'MemberExpression[property.name="requestRejection"]',
+          message:
+            "connection.requestRejection was removed in DSH 0.2.3+; register '/api/...' on ctx.connection.fetch instead.",
+        },
+        {
+          selector: 'Property[key.name="requestBody"][value.value="buffered"]',
+          message:
+            "Use requestBody: 'streaming' with readBoundedJson() so oversized payloads abort before Host buffers them.",
+        },
+        {
+          selector: 'ImportDeclaration[source.value=/^@deepseek-ai\\//]',
+          message:
+            'Do not bare-import @deepseek-ai/* in external Host code; consume Cordis services from ctx.get(...) instead.',
+        },
+      ],
+    },
+  },
+
+  // Client guardrails: prevent Electron Desktop auth bypass and stray top-level Settings nav tabs.
+  {
+    files: ['packages/*/src/**/*.js'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'MemberExpression[property.name="streamBaseUrl"]',
+          message:
+            "Do not fetch streamBaseUrl directly — use transport.fetch or same-origin fetch('/api/...') so Electron Desktop injects cookies.",
+        },
+        {
+          selector: 'Literal[value="settings.section"]',
+          message: 'Do not occupy top-level settings.section; use settings.general.item instead.',
+        },
+      ],
     },
   },
 

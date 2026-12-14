@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Session Recap">
+  <defs>
+    <linearGradient id="sr-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="sr-arc" x1="12" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="sr-fork" x1="20" y1="18" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="55%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#sr-bg)"/>
+  <!-- Recap circular rewind arc -->
+  <path
+    d="M14.5 28.5 A18.5 18.5 0 1 1 20.5 46.2"
+    fill="none"
+    stroke="url(#sr-arc)"
+    stroke-width="4.2"
+    stroke-linecap="round"
+  />
+  <path
+    d="M10.5 23.5 L14.5 30.2 L21.2 26.2"
+    fill="none"
+    stroke="url(#sr-arc)"
+    stroke-width="4.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Forked session branch tree inside -->
+  <path
+    d="M28 43 V23 M28 34 C28 29 39 30 39 24.5"
+    fill="none"
+    stroke="url(#sr-fork)"
+    stroke-width="3.6"
+    stroke-linecap="round"
+  />
+  <circle cx="28" cy="43" r="3.4" fill="url(#sr-fork)"/>
+  <circle cx="28" cy="22.5" r="3.4" fill="url(#sr-fork)"/>
+  <circle cx="39" cy="24" r="3.4" fill="#fde68a"/>
+</svg>

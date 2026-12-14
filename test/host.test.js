@@ -1,5 +1,5 @@
 /**
- * Host-side unit tests for @local/dsh-session-relay:
+ * Host-side unit tests for dsh-session-recap:
  * - Recap generation (ordinary & fork), persistence, freshness & failure preservation
  * - 64 KiB streaming body limit, 429 busy concurrency lock, fork-tree lookup
  * - Fork lineage capture & auto-rename (threshold, sanitization, ledger order, fallback, subagent)
@@ -8,12 +8,12 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { apply } from '../packages/dsh-session-relay/index.js'
+import { apply } from '../packages/dsh-session-recap/index.js'
 import {
   checkAndRename,
   isInheritedForkTitle,
-} from '../packages/dsh-session-relay/src/fork/rename.mjs'
-import { openRelayStore } from '../packages/dsh-session-relay/src/shared/host_utils.mjs'
+} from '../packages/dsh-session-recap/src/fork/rename.mjs'
+import { openRecapStore } from '../packages/dsh-session-recap/src/shared/host_utils.mjs'
 
 /** Create a user message event. */
 function userMsg(seq, text, kind = 'user') {
@@ -279,7 +279,7 @@ test('generates ordinary session recap without mutating session log and tracks f
   })
 
   apply(ctx, {})
-  const first = await postJson(ctx, '/api/session-relay/recap', { sessionId: 's-1' })
+  const first = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-1' })
   assert.equal(first.status, 200)
   assert.equal(first.data.ok, true)
   assert.equal(first.data.cached, false)
@@ -291,18 +291,18 @@ test('generates ordinary session recap without mutating session log and tracks f
   assert.equal(first.data.meta.model, 'deepseek/deepseek-chat')
   assert.equal(session.events.length, 2, 'recap must never append events to the session')
 
-  const cached = await postJson(ctx, '/api/session-relay/recap', { sessionId: 's-1' })
+  const cached = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-1' })
   assert.equal(cached.data.cached, true)
   assert.equal(cached.data.stale, false)
   assert.equal(ctx.llmCalls.length, 1, 'cached recap should not call LLM again')
 
   session.events.push(userMsg(2, '再加一条并发锁'), assistantMsg(3, '好的，加上每会话并发锁'))
-  const getResp = await postJson(ctx, '/api/session-relay/recap/get', { sessionId: 's-1' })
+  const getResp = await postJson(ctx, '/api/session-recap/recap/get', { sessionId: 's-1' })
   assert.equal(getResp.data.exists, true)
   assert.equal(getResp.data.newEventCount, 2)
   assert.equal(getResp.data.stale, true)
 
-  const refreshed = await postJson(ctx, '/api/session-relay/recap', {
+  const refreshed = await postJson(ctx, '/api/session-recap/recap', {
     sessionId: 's-1',
     refresh: true,
   })
@@ -315,7 +315,7 @@ test('generates ordinary session recap without mutating session log and tracks f
 
 test('generates fork-aware recap with parent, siblings, and English prompt support', async () => {
   const parent = makeSession('p-1', {
-    title: 'Session Relay Main',
+    title: 'Session Recap Main',
     events: [
       userMsg(0, 'Plan the architecture'),
       assistantMsg(1, 'Split into shared, fork, recap'),
@@ -342,11 +342,11 @@ test('generates fork-aware recap with parent, siblings, and English prompt suppo
   const ctx = createMockCtx({
     sessions: [parent, forkA, forkB],
     llm: () =>
-      "## What it's doing\nRecap routes\n## Branch context\nForked from Session Relay Main",
+      "## What it's doing\nRecap routes\n## Branch context\nForked from Session Recap Main",
   })
 
   apply(ctx, {})
-  const res = await postJson(ctx, '/api/session-relay/recap', {
+  const res = await postJson(ctx, '/api/session-recap/recap', {
     sessionId: 'f-a',
     language: 'en',
   })
@@ -354,13 +354,13 @@ test('generates fork-aware recap with parent, siblings, and English prompt suppo
   assert.equal(res.data.ok, true)
   assert.equal(res.data.meta.isFork, true)
   assert.equal(res.data.meta.inheritedEventCount, 2)
-  assert.deepEqual(res.data.meta.parent, { id: 'p-1', title: 'Session Relay Main' })
+  assert.deepEqual(res.data.meta.parent, { id: 'p-1', title: 'Session Recap Main' })
   assert.deepEqual(res.data.meta.siblings, [{ id: 'f-b', title: 'Sidebar Fork Tree' }])
 
   const promptText =
     ctx.llmCalls[0].messages?.[0]?.content?.[0]?.text ?? ctx.llmCalls[0].prompt ?? ''
   assert.match(promptText, /## Branch context/)
-  assert.match(promptText, /Session Relay Main/)
+  assert.match(promptText, /Session Recap Main/)
   assert.match(promptText, /Sidebar Fork Tree/)
 })
 
@@ -379,13 +379,13 @@ test('preserves saved recap when regeneration fails', async () => {
   })
 
   apply(ctx, {})
-  const first = await postJson(ctx, '/api/session-relay/recap', { sessionId: 's-fail' })
+  const first = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-fail' })
   assert.equal(first.data.ok, true)
 
   session.events.push(userMsg(2, '新增动态后刷新失败'))
   shouldFail = true
 
-  const failed = await postJson(ctx, '/api/session-relay/recap', {
+  const failed = await postJson(ctx, '/api/session-recap/recap', {
     sessionId: 's-fail',
     refresh: true,
   })
@@ -396,7 +396,7 @@ test('preserves saved recap when regeneration fails', async () => {
   assert.equal(failed.data.newEventCount, 1)
   assert.equal(failed.data.stale, true)
 
-  const stillSaved = await postJson(ctx, '/api/session-relay/recap/get', { sessionId: 's-fail' })
+  const stillSaved = await postJson(ctx, '/api/session-recap/recap/get', { sessionId: 's-fail' })
   assert.equal(stillSaved.data.exists, true)
   assert.equal(stillSaved.data.markdown, '## 在做什么\n第一版有效卡片')
 })
@@ -419,18 +419,18 @@ test('enforces 64 KiB request limit, missing sessionId validation, and 429 concu
 
   apply(ctx, {})
 
-  const missing = await postJson(ctx, '/api/session-relay/recap', {})
+  const missing = await postJson(ctx, '/api/session-recap/recap', {})
   assert.equal(missing.status, 400)
   assert.equal(missing.data.code, 'invalid_request')
 
   const oversized = JSON.stringify({ sessionId: 's-lock', pad: 'x'.repeat(70 * 1024) })
-  const tooLarge = await postJson(ctx, '/api/session-relay/recap', oversized)
+  const tooLarge = await postJson(ctx, '/api/session-recap/recap', oversized)
   assert.equal(tooLarge.status, 400)
   assert.equal(tooLarge.data.code, 'invalid_request')
 
-  const firstPromise = postJson(ctx, '/api/session-relay/recap', { sessionId: 's-lock' })
+  const firstPromise = postJson(ctx, '/api/session-recap/recap', { sessionId: 's-lock' })
   await flushAsync(2)
-  const second = await postJson(ctx, '/api/session-relay/recap', { sessionId: 's-lock' })
+  const second = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-lock' })
   assert.equal(second.status, 429)
   assert.equal(second.data.code, 'busy')
 
@@ -455,7 +455,7 @@ test('fork-tree route returns tree and flat byId preserving orphan fork flags', 
   const ctx = createMockCtx({ sessions: [root, child, orphan] })
 
   apply(ctx, {})
-  const res = await postJson(ctx, '/api/session-relay/fork-tree', {})
+  const res = await postJson(ctx, '/api/session-recap/fork-tree', {})
   assert.equal(res.status, 200)
   assert.equal(res.data.ok, true)
   assert.equal(res.data.byId['root-1'].isFork, false)
@@ -491,7 +491,7 @@ test('auto-rename waits for 2nd own message, strips (fork), respects maxChars, a
     },
   })
 
-  storeRef = openRelayStore(ctx)
+  storeRef = openRecapStore(ctx)
   const cfg = { autoRename: true, autoRenameUserMessages: 2, autoRenameMaxChars: 16 }
 
   const onFirst = await checkAndRename(ctx, 'fork-1', cfg, storeRef)
@@ -543,7 +543,7 @@ test('auto-rename skips user-pinned titles, ignores subagents, and falls back wh
     titles: { 'fork-pinned': { title: '我手动定的标题', source: { kind: 'user' } } },
     llm: null,
   })
-  const store = openRelayStore(ctx)
+  const store = openRecapStore(ctx)
   const cfg = { autoRename: true, autoRenameUserMessages: 2, autoRenameMaxChars: 12 }
 
   assert.equal(await checkAndRename(ctx, 'fork-pinned', cfg, store), false)
@@ -590,10 +590,10 @@ test('captures lineage on session/created and triggers auto-rename via session/e
 test('respects features.fork and features.recap flags and cleans up via effect', async () => {
   const ctxRecapOnly = createMockCtx()
   apply(ctxRecapOnly, { features: { fork: false, recap: true } })
-  assert.equal(ctxRecapOnly.routes.has('/api/session-relay/recap'), true)
-  assert.equal(ctxRecapOnly.routes.has('/api/session-relay/recap/get'), true)
-  assert.equal(ctxRecapOnly.routes.has('/api/session-relay/fork-tree'), false)
-  assert.equal(ctxRecapOnly.routes.has('/api/session-relay/fork-meta'), false)
+  assert.equal(ctxRecapOnly.routes.has('/api/session-recap/recap'), true)
+  assert.equal(ctxRecapOnly.routes.has('/api/session-recap/recap/get'), true)
+  assert.equal(ctxRecapOnly.routes.has('/api/session-recap/fork-tree'), false)
+  assert.equal(ctxRecapOnly.routes.has('/api/session-recap/fork-meta'), false)
   assert.equal(ctxRecapOnly.listeners.has('session/created'), false)
   assert.equal(ctxRecapOnly.listeners.has('session/event'), false)
 
@@ -603,10 +603,10 @@ test('respects features.fork and features.recap flags and cleans up via effect',
 
   const ctxForkOnly = createMockCtx()
   apply(ctxForkOnly, { features: { fork: true, recap: false } })
-  assert.equal(ctxForkOnly.routes.has('/api/session-relay/recap'), false)
-  assert.equal(ctxForkOnly.routes.has('/api/session-relay/recap/get'), false)
-  assert.equal(ctxForkOnly.routes.has('/api/session-relay/fork-tree'), true)
-  assert.equal(ctxForkOnly.routes.has('/api/session-relay/fork-meta'), true)
+  assert.equal(ctxForkOnly.routes.has('/api/session-recap/recap'), false)
+  assert.equal(ctxForkOnly.routes.has('/api/session-recap/recap/get'), false)
+  assert.equal(ctxForkOnly.routes.has('/api/session-recap/fork-tree'), true)
+  assert.equal(ctxForkOnly.routes.has('/api/session-recap/fork-meta'), true)
   assert.equal(ctxForkOnly.listeners.has('session/created'), true)
   assert.equal(ctxForkOnly.listeners.has('session/event'), true)
 
@@ -617,14 +617,14 @@ test('respects features.fork and features.recap flags and cleans up via effect',
     autoRecapIdleMinutes: 7,
     language: 'en',
   })
-  assert.equal(ctxDisabled.routes.has('/api/session-relay/config'), true)
-  assert.equal(ctxDisabled.routes.has('/api/session-relay/recap'), false)
-  assert.equal(ctxDisabled.routes.has('/api/session-relay/recap/get'), false)
-  assert.equal(ctxDisabled.routes.has('/api/session-relay/fork-tree'), false)
-  assert.equal(ctxDisabled.routes.has('/api/session-relay/fork-meta'), false)
+  assert.equal(ctxDisabled.routes.has('/api/session-recap/config'), true)
+  assert.equal(ctxDisabled.routes.has('/api/session-recap/recap'), false)
+  assert.equal(ctxDisabled.routes.has('/api/session-recap/recap/get'), false)
+  assert.equal(ctxDisabled.routes.has('/api/session-recap/fork-tree'), false)
+  assert.equal(ctxDisabled.routes.has('/api/session-recap/fork-meta'), false)
   assert.equal(ctxDisabled.listeners.size, 0)
 
-  const cfgRes = await postJson(ctxDisabled, '/api/session-relay/config', {})
+  const cfgRes = await postJson(ctxDisabled, '/api/session-recap/config', {})
   assert.equal(cfgRes.status, 200)
   assert.deepEqual(cfgRes.data, {
     ok: true,
@@ -673,7 +673,7 @@ test('persists recaps and inferred seeded-fork lineage across plugin restarts', 
   ctx1.emit('session/created', seededFork)
   await flushAsync()
 
-  const gen = await postJson(ctx1, '/api/session-relay/recap', { sessionId: 'f-seed' })
+  const gen = await postJson(ctx1, '/api/session-recap/recap', { sessionId: 'f-seed' })
   assert.equal(gen.data.ok, true)
   assert.equal(gen.data.meta.isFork, true)
   assert.deepEqual(gen.data.meta.parent, { id: 'p-seed', title: '根会话' })
@@ -682,12 +682,12 @@ test('persists recaps and inferred seeded-fork lineage across plugin restarts', 
 
   const ctx2 = createMockCtx({ sessions: [parent, seededFork], sharedDomains, llm: null })
   apply(ctx2, {})
-  const restored = await postJson(ctx2, '/api/session-relay/recap/get', { sessionId: 'f-seed' })
+  const restored = await postJson(ctx2, '/api/session-recap/recap/get', { sessionId: 'f-seed' })
   assert.equal(restored.data.exists, true)
   assert.equal(restored.data.markdown, '## 在做什么\n持久化回顾卡片')
   assert.equal(restored.data.stale, false)
 
-  const treeRes = await postJson(ctx2, '/api/session-relay/fork-tree', {})
+  const treeRes = await postJson(ctx2, '/api/session-recap/fork-tree', {})
   assert.equal(treeRes.data.byId['f-seed'].parentId, 'p-seed')
   assert.equal(treeRes.data.byId['f-seed'].isFork, true)
 })
@@ -699,15 +699,15 @@ test('handles empty sessions, missing model routes, and unsaved recap/get cleanl
 
   apply(ctx, {})
 
-  const emptyRes = await postJson(ctx, '/api/session-relay/recap', { sessionId: 's-empty' })
+  const emptyRes = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-empty' })
   assert.equal(emptyRes.data.ok, false)
   assert.equal(emptyRes.data.code, 'empty_session')
 
-  const noModelRes = await postJson(ctx, '/api/session-relay/recap', { sessionId: 's-nomodel' })
+  const noModelRes = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-nomodel' })
   assert.equal(noModelRes.data.ok, false)
   assert.equal(noModelRes.data.code, 'no_model')
 
-  const unsaved = await postJson(ctx, '/api/session-relay/recap/get', { sessionId: 's-nomodel' })
+  const unsaved = await postJson(ctx, '/api/session-recap/recap/get', { sessionId: 's-nomodel' })
   assert.equal(unsaved.data.ok, true)
   assert.equal(unsaved.data.exists, false)
   assert.equal(unsaved.data.newEventCount, 1)
@@ -784,7 +784,7 @@ test('auto-renames fork-meta recorded DSH increaseTitle while blocking unrecorde
   })
 
   apply(ctx, { autoRenameUserMessages: 2, autoRenameMaxChars: 16 })
-  const metaRes = await postJson(ctx, '/api/session-relay/fork-meta', {
+  const metaRes = await postJson(ctx, '/api/session-recap/fork-meta', {
     sessionId: 'f-ui-1',
     parentId: 'p-ui',
     increaseTitle: true,
@@ -859,21 +859,21 @@ test('upgrades empty-parent fork-of-fork lineage via fork-meta and auto-renames 
   ctx.emit('session/created', forkB)
   await flushAsync()
 
-  const metaA = await postJson(ctx, '/api/session-relay/fork-meta', {
+  const metaA = await postJson(ctx, '/api/session-recap/fork-meta', {
     sessionId: 'fork-A',
     parentId: 'root',
     increaseTitle: true,
   })
   assert.deepEqual(metaA.data, { ok: true, parentId: 'root', recordedTitle: true })
 
-  const metaB = await postJson(ctx, '/api/session-relay/fork-meta', {
+  const metaB = await postJson(ctx, '/api/session-recap/fork-meta', {
     sessionId: 'fork-B',
     parentId: 'fork-A',
     increaseTitle: true,
   })
   assert.deepEqual(metaB.data, { ok: true, parentId: 'fork-A', recordedTitle: true })
 
-  const treeRes = await postJson(ctx, '/api/session-relay/fork-tree', {})
+  const treeRes = await postJson(ctx, '/api/session-recap/fork-tree', {})
   assert.equal(treeRes.data.byId['fork-B'].parentId, 'fork-A')
   assert.equal(treeRes.data.byId['fork-B'].depth, 2)
 
@@ -917,28 +917,28 @@ test('fork-meta rejects missing fields, forged prefix, self-parent, and lineage 
   const ctx = createMockCtx({ sessions: [parent, unrelated, child, grandChild] })
   apply(ctx, { autoRename: false })
 
-  const missing = await postJson(ctx, '/api/session-relay/fork-meta', { sessionId: 'c-val' })
+  const missing = await postJson(ctx, '/api/session-recap/fork-meta', { sessionId: 'c-val' })
   assert.equal(missing.status, 400)
 
-  const selfRef = await postJson(ctx, '/api/session-relay/fork-meta', {
+  const selfRef = await postJson(ctx, '/api/session-recap/fork-meta', {
     sessionId: 'c-val',
     parentId: 'c-val',
   })
   assert.equal(selfRef.status, 400)
 
-  const forged = await postJson(ctx, '/api/session-relay/fork-meta', {
+  const forged = await postJson(ctx, '/api/session-recap/fork-meta', {
     sessionId: 'c-val',
     parentId: 'p-other',
   })
   assert.equal(forged.status, 400)
 
-  const okEdge = await postJson(ctx, '/api/session-relay/fork-meta', {
+  const okEdge = await postJson(ctx, '/api/session-recap/fork-meta', {
     sessionId: 'gc-val',
     parentId: 'c-val',
   })
   assert.equal(okEdge.status, 200)
 
-  const cyclic = await postJson(ctx, '/api/session-relay/fork-meta', {
+  const cyclic = await postJson(ctx, '/api/session-recap/fork-meta', {
     sessionId: 'c-val',
     parentId: 'gc-val',
   })
@@ -959,7 +959,7 @@ test('acquires inFlight lock synchronously so concurrent checkAndRename calls in
       return '单次起名结果'
     },
   })
-  const store = openRelayStore(ctx)
+  const store = openRecapStore(ctx)
   const cfg = { autoRename: true, autoRenameUserMessages: 2, autoRenameMaxChars: 16 }
 
   const results = await Promise.all([
@@ -991,8 +991,8 @@ test('deduplicates concurrent fork-tree requests into a single session list scan
 
   apply(ctx, {})
   const [res1, res2] = await Promise.all([
-    postJson(ctx, '/api/session-relay/fork-tree', {}),
-    postJson(ctx, '/api/session-relay/fork-tree', {}),
+    postJson(ctx, '/api/session-recap/fork-tree', {}),
+    postJson(ctx, '/api/session-recap/fork-tree', {}),
   ])
 
   assert.equal(listCount, 1)
@@ -1041,12 +1041,12 @@ test('does not persist wrong ancestor on session/created when a closer candidate
   await flushAsync()
 
   // During failure, fork-tree must not freeze root-p1 as child-p1's parent.
-  const duringFailure = await postJson(ctx, '/api/session-relay/fork-tree', {})
+  const duringFailure = await postJson(ctx, '/api/session-recap/fork-tree', {})
   assert.equal(duringFailure.data.byId['child-p1'].parentId, null)
 
   // After mid-p1 read recovers, child-p1 resolves to mid-p1 (not root-p1).
   failMid = false
-  const afterRecovery = await postJson(ctx, '/api/session-relay/fork-tree', {})
+  const afterRecovery = await postJson(ctx, '/api/session-recap/fork-tree', {})
   assert.equal(afterRecovery.data.byId['child-p1'].parentId, 'mid-p1')
   assert.equal(afterRecovery.data.byId['mid-p1'].parentId, 'root-p1')
 })

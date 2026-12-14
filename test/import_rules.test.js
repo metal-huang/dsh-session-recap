@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { analyze, layerOf } from '../gate/import_layers.mjs'
 
-const PKG = 'packages/dsh-session-relay'
+const PKG = 'packages/dsh-session-recap'
 
 /**
  * Build a source map from a path-to-text object.

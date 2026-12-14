@@ -1,6 +1,6 @@
 export default {
   lane: 'http',
-  plugin: 'packages/dsh-session-relay',
+  plugin: 'packages/dsh-session-recap',
   spec: 'e2e/api.spec.mjs',
   out: '.tmp/e2e-api',
   mock: {

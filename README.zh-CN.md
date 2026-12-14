@@ -1,0 +1,57 @@
+# dsh-session-recap（会话回顾）
+
+[English](./README.md)
+
+面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 的**分叉感知会话回顾**插件：提供只读回顾卡片、侧栏分叉树嵌套与分支自动起名。
+
+## 核心能力
+
+- **只读会话回顾**：从输入框右侧按钮或侧栏「…」菜单一键打开独立 Markdown 浮层卡片，总结「在做什么 / 最近进展 / 未完成事项」，绝不向原会话写入任何消息。卡片按 DSH profile 持久化保存，实时显示新增动态新鲜度，并支持当前会话闲置后静默后台刷新。
+- **分叉感知与分支关系**：按 `inheritedEventCount` 切分继承历史与本分支自有进展，在回顾卡片底部展示可点击跳转的父会话与兄弟分支列表，并自动排除 subagent 会话。
+- **侧栏分叉树嵌套**：在侧栏会话列表中将普通 fork 折叠嵌套至父会话下方，配单折肘线、展开/收起按钮与悬停血缘提示；父会话已归档或不在列表时以 `⑂` 标识平铺展示。
+- **分支自动起名**：普通 fork 在本分支内积累足够的用户消息后（默认 2 条），自动根据分支自身主题重命名，替换 `(1)` / `(fork)` 编号后缀；用户手动设定的标题始终受到保护、不会被自动覆盖。
+
+## 安装
+
+在 DeepSeek Harness 插件市场搜索 `dsh-session-recap` 安装，或通过 npm 安装：
+
+```bash
+npm install dsh-session-recap
+```
+
+## 配置项
+
+在 `cordis.patch.yml`（`id: session-recap`）下可按需调整：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `features.fork` | `true` | 开关侧栏分叉树嵌套、血缘记录与分支自动起名 |
+| `features.recap` | `true` | 开关输入框/侧栏回顾入口与回顾卡片 |
+| `maxTranscriptChars` | `60000` | 单次回顾送入模型的总字符预算 |
+| `maxEventChars` | `1500` | 单条消息摘录字符上限 |
+| `maxSiblings` | `5` | 兄弟分支最多参与对比的数量 |
+| `maxOutputTokens` | `4096` | 回顾输出 token 上限 |
+| `language` | `"auto"` | 输出语言：`auto`（跟随会话）、`zh` 或 `en` |
+| `model` | `null` | 指定 `{ provider, model }`，为 `null` 时跟随当前/默认模型 |
+| `autoRecap` | `true` | 当前打开会话闲置后静默后台生成回顾 |
+| `autoRecapIdleMinutes` | `3` | 触发静默后台回顾的闲置分钟数 |
+| `autoRename` | `true` | 开关分叉分支自动起名 |
+| `autoRenameUserMessages` | `2` | 触发自动起名所需的分支自有用户消息条数 |
+| `autoRenameMaxChars` | `16` | 自动起名的最大字符数 |
+
+## 关于 DSH v4 分叉血缘的说明
+
+DSH v4 普通分叉在磁盘头中不记录 `header.parentSession`。插件运行期间会在 UI 创建分叉时同步记录精确父子关系与 `increaseTitle` 来源（`POST /api/session-recap/fork-meta`），包括尚未发消息的空父分支再分叉场景；安装插件前已存在的历史分叉则通过继承事件前缀指纹自动回溯匹配。
+
+## 开发与验证
+
+```bash
+npm install
+npm run check:full
+npm run e2e:api
+npm run e2e
+```
+
+## 许可证
+
+[MIT](./LICENSE)

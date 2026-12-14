@@ -19,7 +19,7 @@ import { ROOT, SCAN_FILES, SCAN_ROOTS, walk } from './lib.mjs'
 const LINT_FILE = join(ROOT, 'gate', 'lint_baseline.json')
 const DUP_FILE = join(ROOT, 'gate', 'dup_baseline.json')
 const FORMAT_FILE = join(ROOT, 'gate', 'format_baseline.json')
-const DUP_SCAN = [...SCAN_ROOTS, 'packages/dsh-session-relay/index.js']
+const DUP_SCAN = [...SCAN_ROOTS, 'packages/dsh-session-recap/index.js']
 
 /**
  * Read a JSON file, returning undefined when absent.

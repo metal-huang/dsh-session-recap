@@ -1,23 +1,29 @@
 {
-  "name": "dsh-session-relay-workspace",
+  "name": "dsh-session-recap-workspace",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Repository root for the dsh-session-relay plugin: gate toolchain and shared tooling.",
+  "description": "Repository root for the dsh-session-recap plugin: workspace, gate toolchain, and E2E tests.",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "prepare": "husky",
     "lint": "node gate/lint_runner.mjs",
-    "format": "prettier --write \"packages/*/src/**/*.{js,mjs}\" \"packages/*/*.js\" \"packages/*/*.mjs\" \"gate/**/*.mjs\" \"test/**/*.js\"",
+    "format": "prettier --write \"packages/*/src/**/*.{js,mjs}\" \"packages/*/*.{js,mjs}\" \"gate/**/*.mjs\" \"test/**/*.js\"",
     "format:check": "node gate/format_check.mjs",
     "dup:check": "node gate/dup_check.mjs",
     "imports:check": "node gate/import_rules.mjs",
-    "check:fast": "npm run lint && npm run imports:check && npm run dup:check && npm run format:check",
+    "privacy:check": "node gate/privacy_check.mjs",
+    "check:fast": "npm run lint && npm run imports:check && npm run dup:check && npm run format:check && npm run privacy:check",
     "test": "node --test \"test/**/*.test.js\"",
     "check": "npm run check:fast && npm test",
     "build": "node gate/build_plugin.mjs",
     "check:full": "npm run check && npm run build",
-    "ratchet:tighten": "node gate/ratchet_tighten.mjs"
+    "ratchet:tighten": "node gate/ratchet_tighten.mjs",
+    "e2e": "dsh-plugin-e2e run",
+    "e2e:api": "dsh-plugin-e2e run --config e2e.api.config.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",

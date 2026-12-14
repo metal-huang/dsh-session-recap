@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session Recap",
+    "description": "Fork-aware session recap: what a session is doing, recent progress and leftover work, without touching the conversation. Separates a branch's own progress from inherited history, compares sibling branches, and names branches by their own content."
+  }
+}
