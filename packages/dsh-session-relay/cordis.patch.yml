@@ -21,9 +21,13 @@
         # 指定模型路由；null 表示跟随默认模型
         # model: { provider: deepseek, model: deepseek-chat }
         model: null
+        # 当前打开会话闲置后后台自动生成回顾
+        autoRecap: true
+        # 闲置几分钟触发自动回顾
+        autoRecapIdleMinutes: 3
         # fork 分支自动起名
         autoRename: true
         # 分叉后积累几条用户消息才自动起名
         autoRenameUserMessages: 2
-        # 自动起的名字是否带父标题族标识
-        autoRenameParentPrefix: true
+        # 自动起名的最大字符数
+        autoRenameMaxChars: 16

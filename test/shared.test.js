@@ -1,0 +1,619 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  extractText,
+  isUserMessage,
+  countUserMessagesAfterFork,
+  splitInheritedAndOwn,
+  foldEvents,
+} from '../packages/dsh-session-relay/src/shared/extract.mjs'
+import {
+  isOrdinaryFork,
+  prefixFingerprint,
+  matchesPrefix,
+  inferParentId,
+  readSessionLog,
+  readAuthoritativeTitle,
+  listSessionSummaries,
+  buildForkTree,
+  findParent,
+  findSiblings,
+  getLineage,
+} from '../packages/dsh-session-relay/src/shared/lineage.mjs'
+import {
+  MAX_REQUEST_BYTES,
+  readBoundedJson,
+  jsonResponse,
+  resolveLlmRoute,
+  streamLlmText,
+  openRelayStore,
+} from '../packages/dsh-session-relay/src/shared/host_utils.mjs'
+import { relativeTime } from '../packages/dsh-session-relay/src/shared/time.mjs'
+
+function makeUserEvent(seq, text, source = { kind: 'user' }, time = 1000 + seq) {
+  return {
+    seq,
+    time,
+    type: 'user/message',
+    data: {
+      id: `m-${seq}-${text.slice(0, 8)}`,
+      content: [{ type: 'text', text }],
+      ...(source !== 'omit' ? { source } : {}),
+    },
+  }
+}
+
+function makeAssistantEvent(seq, text, nested = false) {
+  const payload = nested
+    ? { id: `a-${seq}`, message: { content: [{ type: 'text', text }] } }
+    : { id: `a-${seq}`, content: [{ type: 'text', text }] }
+  return { seq, time: 1000 + seq, type: 'assistant/message', data: payload }
+}
+
+function makeMockKvHarness(initialTables = {}) {
+  const disk = {
+    recaps: { ...(initialTables.recaps ?? {}) },
+    titles: { ...(initialTables.titles ?? {}) },
+    lineage: { ...(initialTables.lineage ?? {}) },
+  }
+  const ops = []
+  let failNextPut = false
+  let openedDescriptor = null
+  let closedCount = 0
+
+  const unit = {
+    async loadAll() {
+      ops.push('loadAll')
+      return {
+        tables: {
+          recaps: { ...disk.recaps },
+          titles: { ...disk.titles },
+          lineage: { ...disk.lineage },
+        },
+        global: null,
+      }
+    },
+    async putRecord(table, key, value) {
+      ops.push(`put:${table}:${key}`)
+      if (failNextPut) {
+        failNextPut = false
+        throw new Error('disk full')
+      }
+      disk[table][key] = structuredClone(value)
+    },
+    async deleteRecord(table, key) {
+      ops.push(`del:${table}:${key}`)
+      delete disk[table][key]
+    },
+    async close() {
+      ops.push('close')
+      closedCount += 1
+    },
+  }
+
+  const ctx = {
+    get(name) {
+      if (name !== 'storage') return undefined
+      return {
+        get(backend) {
+          if (backend !== 'json') return undefined
+          return {
+            kv: {
+              async open(desc) {
+                openedDescriptor = desc
+                return unit
+              },
+            },
+          }
+        },
+      }
+    },
+  }
+
+  return {
+    ctx,
+    disk,
+    ops,
+    getDescriptor: () => openedDescriptor,
+    getClosedCount: () => closedCount,
+    failNextPut: () => {
+      failNextPut = true
+    },
+  }
+}
+
+// ---------- extract.mjs ----------
+
+test('extractText handles user, assistant (flat & nested), tool/call, and ignores others', () => {
+  assert.equal(extractText(makeUserEvent(0, 'hello world')), 'hello world')
+  assert.equal(
+    extractText({ type: 'user/message', data: { content: 'plain string' } }),
+    'plain string',
+  )
+  assert.equal(extractText(makeAssistantEvent(1, 'reply flat', false)), 'reply flat')
+  assert.equal(extractText(makeAssistantEvent(2, 'reply v4', true)), 'reply v4')
+  assert.equal(
+    extractText({
+      type: 'assistant/message',
+      data: {
+        message: {
+          content: [
+            { type: 'reasoning', text: 'hidden' },
+            { type: 'text', text: 'part1' },
+            { type: 'text', text: 'part2' },
+          ],
+        },
+      },
+    }),
+    'part1\npart2',
+  )
+  assert.equal(
+    extractText({ type: 'tool/call', data: { name: 'read_file', input: { path: 'a.js' } } }),
+    '[tool: read_file] {"path":"a.js"}',
+  )
+  assert.equal(
+    extractText({ type: 'tool/call', data: { name: 'bash', arguments: '{\n  "cmd": "ls"\n}' } }),
+    '[tool: bash] { "cmd": "ls" }',
+  )
+  assert.equal(extractText({ type: 'turn/start', data: { turn: 1 } }), '')
+  assert.equal(extractText(null), '')
+})
+
+test('isUserMessage filters injected sources strictly and accepts user or non-empty sourceless', () => {
+  assert.equal(isUserMessage(makeUserEvent(0, 'hi', { kind: 'user' })), true)
+  assert.equal(isUserMessage(makeUserEvent(1, 'hi', 'omit')), true)
+  assert.equal(isUserMessage(makeUserEvent(2, '   ', 'omit')), false)
+
+  for (const kind of ['system', 'tool', 'subagent', 'plugin', 'model-selection']) {
+    assert.equal(isUserMessage(makeUserEvent(3, 'injected', { kind })), false)
+  }
+  assert.equal(isUserMessage(makeAssistantEvent(4, 'assistant text')), false)
+})
+
+test('countUserMessagesAfterFork and splitInheritedAndOwn use inheritedEventCount as sole cut', () => {
+  const events = [
+    makeUserEvent(0, 'inherited u0'),
+    makeAssistantEvent(1, 'inherited a1'),
+    makeUserEvent(2, 'own u2'),
+    makeUserEvent(3, 'injected', { kind: 'system' }),
+    makeUserEvent(4, 'own u4'),
+  ]
+
+  assert.equal(countUserMessagesAfterFork(events, 2), 2)
+  assert.equal(countUserMessagesAfterFork(events, 0), 3)
+
+  const split = splitInheritedAndOwn(events, 2)
+  assert.deepEqual(
+    split.inherited.map((e) => e.seq),
+    [0, 1],
+  )
+  assert.deepEqual(
+    split.own.map((e) => e.seq),
+    [2, 3, 4],
+  )
+
+  const noSeq = [{ type: 'user/message' }, { type: 'assistant/message' }, { type: 'user/message' }]
+  const byIndex = splitInheritedAndOwn(noSeq, 1)
+  assert.equal(byIndex.inherited.length, 1)
+  assert.equal(byIndex.own.length, 2)
+})
+
+test('foldEvents preserves head and tail with omission marker when exceeding budget', () => {
+  const events = []
+  for (let i = 0; i < 20; i += 1) {
+    const label = `EVENT_${String(i).padStart(2, '0')}_` + 'x'.repeat(40)
+    events.push(i % 2 === 0 ? makeUserEvent(i, label) : makeAssistantEvent(i, label, true))
+  }
+
+  const smallFit = foldEvents(events.slice(0, 2), 1000, 1500)
+  assert.ok(smallFit.includes('[User] EVENT_00_'))
+  assert.ok(smallFit.includes('[Assistant] EVENT_01_'))
+  assert.ok(!smallFit.includes('omitted'))
+
+  const folded = foldEvents(events, 500, 1500)
+  assert.ok(folded.length <= 500, `expected folded length <= 500, got ${folded.length}`)
+  assert.ok(folded.includes('[User] EVENT_00_'), 'opening event must survive')
+  assert.ok(folded.includes('[Assistant] EVENT_19_'), 'latest event must survive')
+  assert.match(folded, /\n---\n\[… omitted \d+ earlier events …\]\n---\n/)
+})
+
+// ---------- lineage.mjs ----------
+
+test('isOrdinaryFork, prefixFingerprint, matchesPrefix, and inferParentId handle DSH v4 forks', () => {
+  assert.equal(isOrdinaryFork({ isSeeded: true }, 4), true)
+  assert.equal(isOrdinaryFork({ parentSession: 'p1', isSeeded: false }, 0), true)
+  assert.equal(
+    isOrdinaryFork({ origin: 'subagent', parentSession: 'p1', isSeeded: true }, 4),
+    false,
+  )
+  assert.equal(isOrdinaryFork({ isSeeded: false }, 0), false)
+
+  const sharedPrefix = [makeUserEvent(0, 'root q'), makeAssistantEvent(1, 'root a', true)]
+  const rootSnap = {
+    id: 'root',
+    header: { id: 'root', createdAt: 1000, isSeeded: false },
+    inheritedEventCount: 0,
+    events: [...sharedPrefix, makeUserEvent(2, 'root follow-up')],
+  }
+  const childSnap = {
+    id: 'child',
+    header: { id: 'child', createdAt: 2000, isSeeded: true },
+    inheritedEventCount: 2,
+    events: [...sharedPrefix, makeUserEvent(2, 'child branch')],
+  }
+  const grandchildSnap = {
+    id: 'grandchild',
+    header: { id: 'grandchild', createdAt: 3000, isSeeded: true },
+    inheritedEventCount: 2,
+    events: [...sharedPrefix, makeUserEvent(2, 'grandchild branch')],
+  }
+  const subagentSnap = {
+    id: 'sub',
+    header: { id: 'sub', createdAt: 2500, isSeeded: true, origin: 'subagent' },
+    inheritedEventCount: 2,
+    events: [...sharedPrefix, makeUserEvent(2, 'sub work')],
+  }
+
+  const fp = prefixFingerprint(grandchildSnap.events, 2)
+  assert.ok(fp)
+  assert.equal(matchesPrefix(rootSnap.events, fp), true)
+  assert.equal(matchesPrefix(childSnap.events, fp), true)
+  assert.equal(matchesPrefix(sharedPrefix.slice(0, 1), fp), false)
+
+  // Closest ancestor (child, createdAt 2000) beats root (1000); subagent (2500) is excluded.
+  const all = [rootSnap, childSnap, subagentSnap, grandchildSnap]
+  assert.equal(inferParentId(grandchildSnap, all), 'child')
+  assert.equal(inferParentId(childSnap, all), 'root')
+  assert.equal(inferParentId(subagentSnap, all), undefined)
+  assert.equal(
+    inferParentId({ id: 'legacy', header: { parentSession: 'explicit-p' }, events: [] }, all),
+    'explicit-p',
+  )
+})
+
+test('readSessionLog, readAuthoritativeTitle, listSessionSummaries, and getLineage integrate', async () => {
+  const shared = [makeUserEvent(0, 'start'), makeAssistantEvent(1, 'ack', true)]
+  const mainExtra = makeUserEvent(2, 'main progress')
+  const logs = {
+    s1: {
+      session: { id: 's1', createdAt: 100, isSeeded: false },
+      inheritedEventCount: 0,
+      events: [...shared, mainExtra, makeAssistantEvent(3, 'main reply', true)],
+    },
+    s2: {
+      session: { id: 's2', createdAt: 200, isSeeded: true },
+      inheritedEventCount: 2,
+      events: [...shared, makeUserEvent(2, 'fork a')],
+    },
+    s3: {
+      session: { id: 's3', createdAt: 300, isSeeded: true },
+      inheritedEventCount: 3,
+      events: [...shared, mainExtra, makeUserEvent(3, 'fork b')],
+    },
+  }
+  const records = [
+    { header: logs.s1.session },
+    { header: logs.s2.session },
+    { header: logs.s3.session },
+    { header: { id: 'sub1', createdAt: 250, origin: 'subagent', parentSession: 's1' } },
+  ]
+  const ctx = {
+    get(name) {
+      if (name === 'sessionQuery') {
+        return {
+          async listSessions() {
+            return records
+          },
+          async readSession(id) {
+            if (!logs[id]) throw new Error('not found')
+            return logs[id]
+          },
+          async readTitleSnapshots(ids) {
+            return ids.map((id) => ({
+              sessionId: id,
+              status: 'fulfilled',
+              value: {
+                session: logs[id].session,
+                title: { title: `Title ${id}`, source: { kind: 'user' } },
+              },
+            }))
+          },
+          async readTitle(id) {
+            if (!logs[id]) return undefined
+            return { title: `Title ${id}`, source: { kind: 'user' } }
+          },
+        }
+      }
+      if (name === 'sessionTitle') {
+        return { get: (s) => ({ title: `Live ${s.id}`, source: { kind: 'fallback' } }) }
+      }
+      return undefined
+    },
+    sessions: {
+      get(id) {
+        if (id !== 'live-only') return undefined
+        return {
+          id,
+          header: { id, createdAt: 400 },
+          displayTitle: 'MUST_NOT_USE',
+          inheritedEventCount: 1,
+          snapshotEvents: () => [makeUserEvent(0, 'live')],
+        }
+      },
+    },
+  }
+
+  const liveSnap = await readSessionLog(ctx, 'live-only')
+  assert.equal(liveSnap?.events.length, 1)
+  assert.equal(liveSnap?.inheritedEventCount, 1)
+
+  const liveTitle = await readAuthoritativeTitle(ctx, 'live-only')
+  assert.equal(liveTitle?.title, 'Live live-only')
+
+  const noTitleCtx = { sessions: ctx.sessions }
+  assert.equal(await readAuthoritativeTitle(noTitleCtx, 'live-only'), undefined)
+
+  const summaries = await listSessionSummaries(ctx)
+  assert.deepEqual(
+    summaries.map((s) => s.id),
+    ['s1', 's2', 's3'],
+  )
+  assert.equal(summaries.find((s) => s.id === 's2')?.parentSession, 's1')
+  assert.equal(summaries.find((s) => s.id === 's3')?.parentSession, 's1')
+
+  const lineage = await getLineage(ctx, 's2', new Map(), 5)
+  assert.equal(lineage.isFork, true)
+  assert.equal(lineage.parent?.id, 's1')
+  assert.deepEqual(
+    lineage.siblings.map((s) => s.id),
+    ['s3'],
+  )
+  assert.equal(findParent(summaries, 's2')?.id, 's1')
+  assert.equal(findSiblings(summaries, 's2', 1).length, 1)
+})
+
+test('buildForkTree attaches isFork, sorts by createdAt, and breaks cycles safely', () => {
+  const summaries = [
+    { id: 'c2', title: 'C2', parentSession: 'r', createdAt: 300, inheritedEventCount: 2 },
+    { id: 'r', title: 'Root', createdAt: 100 },
+    { id: 'c1', title: 'C1', parentSession: 'r', createdAt: 200, isSeeded: true },
+    { id: 'self', title: 'Self', parentSession: 'self', createdAt: 400 },
+    { id: 'cycA', title: 'Cycle A', parentSession: 'cycB', createdAt: 500 },
+    { id: 'cycB', title: 'Cycle B', parentSession: 'cycA', createdAt: 600 },
+    { id: 'orphan', title: 'Orphan', parentSession: 'missing', createdAt: 700, isSeeded: true },
+  ]
+
+  const roots = buildForkTree(summaries)
+  assert.deepEqual(
+    roots.map((n) => n.id),
+    ['r', 'self', 'cycA', 'orphan'],
+  )
+  assert.equal(roots[0].isFork, false)
+  assert.deepEqual(
+    roots[0].children.map((n) => [n.id, n.depth, n.isFork]),
+    [
+      ['c1', 1, true],
+      ['c2', 1, true],
+    ],
+  )
+  assert.equal(roots[2].depth, 0)
+  assert.deepEqual(
+    roots[2].children.map((n) => [n.id, n.depth]),
+    [['cycB', 1]],
+  )
+  assert.equal(roots[3].isFork, true)
+})
+
+// ---------- host_utils.mjs ----------
+
+test('readBoundedJson cancels stream immediately past maxBytes and validates plain JSON objects', async () => {
+  assert.equal(MAX_REQUEST_BYTES, 64 * 1024)
+
+  const okReq = new Request('http://localhost/test', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 's1' }),
+  })
+  assert.deepEqual(await readBoundedJson(okReq, 1024), { sessionId: 's1' })
+
+  const emptyReq = new Request('http://localhost/test', { method: 'GET' })
+  assert.deepEqual(await readBoundedJson(emptyReq, 1024), {})
+
+  const arrayReq = new Request('http://localhost/test', { method: 'POST', body: '[1,2,3]' })
+  assert.equal(await readBoundedJson(arrayReq, 1024), undefined)
+
+  const headerOverReq = {
+    headers: new Headers({ 'content-length': '2048' }),
+    body: {
+      getReader() {
+        throw new Error('should not read body when content-length exceeds maxBytes')
+      },
+    },
+  }
+  assert.equal(await readBoundedJson(headerOverReq, 1024), undefined)
+
+  let pulls = 0
+  let cancelled = false
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulls += 1
+      controller.enqueue(new Uint8Array(64).fill(97))
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  const overStreamReq = { headers: new Headers(), body: stream }
+  const res = await readBoundedJson(overStreamReq, 100)
+  assert.equal(res, undefined)
+  assert.equal(cancelled, true)
+  assert.ok(pulls <= 3, `expected early cancel, got ${pulls} pulls`)
+})
+
+test('jsonResponse sets UTF-8 JSON content-type and no-store cache header', async () => {
+  const resp = jsonResponse({ ok: true, msg: '你好' }, 201)
+  assert.equal(resp.status, 201)
+  assert.equal(resp.headers.get('content-type'), 'application/json; charset=utf-8')
+  assert.equal(resp.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await resp.json(), { ok: true, msg: '你好' })
+})
+
+test('resolveLlmRoute follows config -> header -> projection -> default precedence', () => {
+  const session = {
+    requestHeader: () => ({
+      config: { provider: 'hdr-p', model: 'hdr-m', reasoningEffort: 'low' },
+    }),
+  }
+  const baseCtx = {
+    sessions: { get: (id) => (id === 's1' ? session : undefined) },
+    get(name) {
+      if (name === 'sessionProjections') {
+        return {
+          stateOf: () => ({
+            pending: { provider: 'proj-p', model: 'proj-m' },
+            lastUsed: { provider: 'last-p', model: 'last-m' },
+          }),
+        }
+      }
+      if (name === 'agentDefaultModel') {
+        return { currentSelection: () => ({ provider: 'def-p', model: 'def-m' }) }
+      }
+      return undefined
+    },
+  }
+
+  assert.deepEqual(resolveLlmRoute(baseCtx, 's1', { provider: 'cfg-p', model: 'cfg-m' }), {
+    provider: 'cfg-p',
+    model: 'cfg-m',
+  })
+  assert.deepEqual(resolveLlmRoute(baseCtx, 's1', null), {
+    provider: 'hdr-p',
+    model: 'hdr-m',
+    reasoningEffort: 'low',
+  })
+
+  session.requestHeader = () => undefined
+  assert.deepEqual(resolveLlmRoute(baseCtx, 's1', null), {
+    provider: 'proj-p',
+    model: 'proj-m',
+  })
+  assert.deepEqual(resolveLlmRoute(baseCtx, 'unknown', null), {
+    provider: 'def-p',
+    model: 'def-m',
+  })
+})
+
+test('streamLlmText assembles text-delta, retries on UNSUPPORTED_REASONING_EFFORT, and surfaces errors', async () => {
+  const calls = []
+  const ctx = {
+    get(name) {
+      if (name !== 'llm') return undefined
+      return {
+        async *stream(req) {
+          calls.push(req)
+          if (req.reasoningEffort) {
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'not supported' },
+              },
+            }
+            return
+          }
+          yield { type: 'text-delta', text: '  Hello ' }
+          yield { type: 'text-delta', delta: 'world' }
+          yield { type: 'text', text: '!  ' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+
+  const out = await streamLlmText(ctx, {
+    provider: 'p',
+    model: 'm',
+    system: 'sys',
+    prompt: 'hi',
+    maxTokens: 128,
+  })
+  assert.equal(out, 'Hello world!')
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].reasoningEffort, 'off')
+  assert.equal('reasoningEffort' in calls[1], false)
+
+  const errCtx = {
+    llm: {
+      async *stream() {
+        yield { type: 'finish', reason: 'error', failure: { message: 'rate limited' } }
+      },
+    },
+  }
+  await assert.rejects(
+    () => streamLlmText(errCtx, { provider: 'p', model: 'm', prompt: 'hi' }),
+    /rate limited/,
+  )
+})
+
+test('openRelayStore falls back to in-memory Maps and roundtrips through mock KvUnit', async () => {
+  const memStore = openRelayStore({})
+  await memStore.ready
+  await memStore.put('recaps', 's1', { markdown: 'hi' })
+  assert.deepEqual(memStore.get('recaps', 's1'), { markdown: 'hi' })
+  assert.deepEqual(memStore.entries('recaps'), [['s1', { markdown: 'hi' }]])
+  assert.equal(memStore.mapOf('recaps').get('s1')?.markdown, 'hi')
+  await memStore.delete('recaps', 's1')
+  assert.equal(memStore.get('recaps', 's1'), undefined)
+  await memStore.close()
+
+  const harness = makeMockKvHarness({
+    recaps: { old: { markdown: 'from disk' } },
+    titles: { old: { title: 'kept' } },
+  })
+  const store1 = openRelayStore(harness.ctx, 'session_relay')
+  // Synchronous write before ready resolves must not be clobbered by loadAll.
+  store1.put('titles', 'old', { title: 'override' })
+  await store1.ready
+  assert.deepEqual(harness.getDescriptor(), {
+    name: 'session_relay',
+    version: 1,
+    tables: ['recaps', 'titles', 'lineage'],
+    hasGlobal: false,
+    layout: 'per-record',
+  })
+  assert.deepEqual(store1.get('recaps', 'old'), { markdown: 'from disk' })
+  assert.deepEqual(store1.get('titles', 'old'), { title: 'override' })
+
+  harness.failNextPut()
+  await store1.put('lineage', 's2', { parentId: 's1' })
+  assert.deepEqual(store1.get('lineage', 's2'), { parentId: 's1' })
+
+  store1.put('recaps', 's2', { markdown: 'persisted' })
+  store1.delete('recaps', 'old')
+  await store1.close()
+  assert.equal(harness.getClosedCount(), 1)
+
+  const store2 = openRelayStore(harness.ctx, 'session_relay')
+  await store2.ready
+  assert.equal(store2.get('recaps', 'old'), undefined)
+  assert.deepEqual(store2.get('recaps', 's2'), { markdown: 'persisted' })
+  assert.deepEqual(store2.get('titles', 'old'), { title: 'override' })
+  await store2.close()
+})
+
+// ---------- time.mjs ----------
+
+test('relativeTime formats zh (default) and en across all ranges', () => {
+  const now = 1_700_000_000_000
+  assert.equal(relativeTime(now + 5000, now), '刚刚')
+  assert.equal(relativeTime(now - 30_000, now), '刚刚')
+  assert.equal(relativeTime(now - 5 * 60_000, now), '5 分钟前')
+  assert.equal(relativeTime(now - 2 * 3600_000, now), '2 小时前')
+  assert.equal(relativeTime(now - 3 * 86400_000, now), '3 天前')
+
+  assert.equal(relativeTime(now + 5000, now, 'en'), 'just now')
+  assert.equal(relativeTime(now - 30_000, now, 'en'), 'just now')
+  assert.equal(relativeTime(now - 5 * 60_000, now, 'en'), '5m ago')
+  assert.equal(relativeTime(now - 2 * 3600_000, now, 'en-US'), '2h ago')
+  assert.equal(relativeTime(now - 3 * 86400_000, now, 'en'), '3d ago')
+})

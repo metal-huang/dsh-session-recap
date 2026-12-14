@@ -1,159 +1,610 @@
 /**
- * Recap Host 侧：HTTP 路由 + 模型调用 + 卡片持久化。
+ * Recap Host 侧：HTTP 路由、结构化回顾生成、新鲜度计算、并发锁与分叉树查询。
  *
- * POST /session-relay/recap { sessionId } -> { ok, markdown, meta }
- * 读会话事件 → 构建摘录 → 调模型 → 返回 Markdown。
- * 卡片持久化到内存 Map（后续可迁移到 storageDomain）。
+ * 三条路由均通过 ctx.connection.fetch.register 注册（POST + streaming）：
+ * - POST /api/session-relay/recap       生成或读取回顾卡片（只读会话日志）
+ * - POST /api/session-relay/recap/get   读取已持久化卡片与实时新鲜度
+ * - POST /api/session-relay/fork-tree   读取分叉树与平铺血缘索引 byId
  */
-import { foldEvents } from '../shared/extract.mjs'
-import { buildForkTree, listSummaries, getLineage, getSessionEvents } from '../shared/lineage.mjs'
 
-/** 卡片存储 */
-const RECAP_STORE = new Map()
+import { foldEvents, splitInheritedAndOwn } from '../shared/extract.mjs'
+import {
+  buildForkTree,
+  getLineage,
+  listSessionSummaries,
+  readSessionLog,
+} from '../shared/lineage.mjs'
+import {
+  jsonResponse,
+  MAX_REQUEST_BYTES,
+  readBoundedJson,
+  resolveLlmRoute,
+  streamLlmText,
+} from '../shared/host_utils.mjs'
 
-const JSON_HEADERS = { 'Content-Type': 'application/json' }
+const RECAP_TIMEOUT_MS = 90_000
+const INHERITED_BUDGET_RATIO = 0.35
 
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS })
-}
-
-function badRequest(message) {
-  return jsonResponse({ ok: false, error: message }, 400)
-}
-
-function serverError(error) {
-  return jsonResponse({ ok: false, error: String(error?.message ?? error) }, 500)
+/**
+ * 解析回顾输出语言。
+ * @param {unknown} requested 请求体指定语言
+ * @param {unknown} configured 插件配置语言
+ * @param {string} sample 用于自动检测的文本摘录
+ * @returns {'zh' | 'en'}
+ */
+function resolveLanguage(requested, configured, sample) {
+  if (requested === 'zh' || requested === 'en') return requested
+  if (configured === 'zh' || configured === 'en') return configured
+  const cjk = (sample.match(/[\u4e00-\u9fff]/g) ?? []).length
+  const latin = (sample.match(/[A-Za-z]/g) ?? []).length
+  if (cjk === 0 && latin > 0) return 'en'
+  return 'zh'
 }
 
 /**
- * 生成回顾。
+ * 合并客户端中止信号与服务端超时信号。
+ * @param {AbortSignal | undefined} requestSignal
+ * @returns {AbortSignal}
  */
-async function generateRecap(ctx, sessionId, config) {
-  const events = getSessionEvents(ctx, sessionId)
-  if (events.length === 0) return { ok: false, error: '会话没有内容' }
-
-  const lineage = getLineage(ctx, sessionId)
-  const transcript = foldEvents(
-    events,
-    config.maxTranscriptChars ?? 60000,
-    config.maxEventChars ?? 1500,
-  )
-
-  const parts = ['总结这个会话。格式：在做什么 / 最近进展 / 未完成事项。用简洁的中文回答。']
-  if (lineage.isFork) {
-    parts.push(`\n这是一个 fork 分支，从「${lineage.parent?.title ?? '未知'}」分叉出来。`)
-    if (lineage.siblings.length > 0) {
-      parts.push(`兄弟分支：${lineage.siblings.map((s) => s.title).join('、')}。`)
-    }
+function buildRecapSignal(requestSignal) {
+  const timeoutSignal = AbortSignal.timeout(RECAP_TIMEOUT_MS)
+  if (requestSignal && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([requestSignal, timeoutSignal])
   }
-  parts.push(`\n会话内容：\n${transcript}`)
+  return requestSignal ?? timeoutSignal
+}
 
-  const llm = ctx.get('llm')
-  if (!llm) return { ok: false, error: '模型服务不可用' }
+/**
+ * 计算已保存回顾卡片相对当前会话日志的新鲜度。
+ * @param {any} saved 已保存卡片
+ * @param {number} currentEventCount 当前事件总数
+ * @returns {{ newEventCount: number, stale: boolean }}
+ */
+function computeFreshness(saved, currentEventCount) {
+  if (!saved) return { newEventCount: currentEventCount, stale: true }
+  const covered = saved.meta?.eventCount ?? 0
+  const newEventCount = Math.max(0, currentEventCount - covered)
+  return { newEventCount, stale: newEventCount > 0 }
+}
 
-  const session = ctx.sessions?.get(sessionId)
-  const route = config.model ?? session?.requestHeader()?.config
-  const provider = route?.provider
-  const model = route?.model
-  if (!provider || !model) return { ok: false, error: '没有可用的模型路由' }
-
+/**
+ * 安全读取并校验带 sessionId 的 JSON 请求体。
+ * @param {Request} request
+ * @returns {Promise<{ body?: any, sessionId?: string, error?: Response }>}
+ */
+async function parseSessionRequest(request) {
+  let body
   try {
-    const { BlockAssembler } = await import('@deepseek-ai/dsh-llm')
-    const assembler = new BlockAssembler()
-
-    for await (const chunk of llm.stream({
-      provider,
-      model,
-      messages: [{ role: 'user', content: [{ type: 'text', text: parts.join('\n') }] }],
-      maxTokens: config.maxOutputTokens ?? 4096,
-      sessionId,
-    })) {
-      assembler.push(chunk)
-      if (chunk.type === 'finish') break
+    body = await readBoundedJson(request, MAX_REQUEST_BYTES)
+  } catch {
+    body = undefined
+  }
+  if (!body || typeof body !== 'object' || typeof body.sessionId !== 'string') {
+    return {
+      error: jsonResponse(
+        { ok: false, code: 'invalid_request', error: '缺少有效的 sessionId' },
+        400,
+      ),
     }
-
-    const markdown = assembler.text?.trim()
-    if (!markdown) return { ok: false, error: '模型没有返回内容' }
-
-    const meta = {
-      generatedAt: Date.now(),
-      eventCount: events.length,
-      coveredSeq: events[events.length - 1]?.seq ?? 0,
-      isFork: lineage.isFork,
-      parentTitle: lineage.parent?.title,
-      siblings: lineage.siblings.map((s) => ({ id: s.id, title: s.title })),
+  }
+  const sessionId = body.sessionId.trim()
+  if (!sessionId) {
+    return {
+      error: jsonResponse(
+        { ok: false, code: 'invalid_request', error: '缺少有效的 sessionId' },
+        400,
+      ),
     }
+  }
+  return { body, sessionId }
+}
 
-    RECAP_STORE.set(sessionId, { markdown, meta })
-    return { ok: true, markdown, meta }
-  } catch (error) {
-    return { ok: false, error: String(error?.message ?? error) }
+/**
+ * 按普通会话或分叉会话切分并折叠事件摘录。
+ * @param {any[]} events
+ * @param {number} inheritedEventCount
+ * @param {boolean} isFork
+ * @param {any} config
+ * @returns {{ text: string, inheritedText: string, ownText: string }}
+ */
+function buildTranscriptData(events, inheritedEventCount, isFork, config) {
+  const maxChars = config.maxTranscriptChars ?? 60000
+  const maxEventChars = config.maxEventChars ?? 1500
+  if (!isFork) {
+    const text = foldEvents(events, maxChars, maxEventChars)
+    return { text, inheritedText: '', ownText: text }
+  }
+  const { inherited, own } = splitInheritedAndOwn(events, inheritedEventCount)
+  const inheritedBudget = Math.floor(maxChars * INHERITED_BUDGET_RATIO)
+  const ownBudget = Math.max(1000, maxChars - inheritedBudget)
+  const inheritedText = foldEvents(inherited, inheritedBudget, maxEventChars)
+  const ownText = foldEvents(own, ownBudget, maxEventChars)
+  return { text: `${inheritedText}\n${ownText}`.trim(), inheritedText, ownText }
+}
+
+/**
+ * 格式化中文分叉上下文段落。
+ */
+function formatChineseForkSection(data, lineage) {
+  const parentLabel = lineage.parent?.title || lineage.parent?.id || '未知父会话'
+  const siblingNames = (lineage.siblings ?? []).map((s) => s.title || s.id)
+  const siblingLine =
+    siblingNames.length > 0 ? `兄弟分支：${siblingNames.join('、')}` : '兄弟分支：暂无'
+  return [
+    '## 分支情况',
+    '说明本分支从哪个父会话分叉、与继承前缀相比本分支聚焦什么，以及各兄弟分支在做什么。',
+    '',
+    '【分支信息】',
+    `父会话：${parentLabel}`,
+    siblingLine,
+    '',
+    '【分叉前继承历史（仅作背景）】',
+    data.inheritedText || '（无）',
+    '',
+    '【分叉后本分支自己的内容（回顾重点）】',
+    data.ownText || '（无）',
+  ]
+}
+
+/**
+ * 构建中文结构化回顾提示词。
+ * @param {{ text: string, inheritedText: string, ownText: string }} data
+ * @param {any} lineage
+ * @returns {string}
+ */
+function formatChinesePrompt(data, lineage) {
+  const lines = [
+    '你是一个「会话回顾」助手。用户隔了一段时间回到这个会话，需要一份简洁准确的接手回顾。',
+    '请直接输出 Markdown 正文（不要客套话，不要编造事实），严格使用以下小节：',
+    '## 在做什么',
+    '一到三句话概括当前会话目标。',
+    '## 最近进展',
+    '3 到 8 条要点，最近的、最重要的在前，只写结论。',
+    '## 未完成事项',
+    '列出尚未完成的工作、待回答的问题或遗留风险；若无明显遗留请写「无明显遗留」。',
+  ]
+  if (lineage.isFork) {
+    lines.push(...formatChineseForkSection(data, lineage))
+    return lines.join('\n')
+  }
+  lines.push('', '【会话摘录】', data.text || '（无）')
+  return lines.join('\n')
+}
+
+/**
+ * 格式化英文分叉上下文段落。
+ */
+function formatEnglishForkSection(data, lineage) {
+  const parentLabel = lineage.parent?.title || lineage.parent?.id || 'Unknown parent'
+  const siblingNames = (lineage.siblings ?? []).map((s) => s.title || s.id)
+  const siblingLine =
+    siblingNames.length > 0
+      ? `Sibling branches: ${siblingNames.join(', ')}`
+      : 'Sibling branches: none'
+  return [
+    '## Branch context',
+    'Explain which parent session this branch forked from, what this branch focuses on separately from the inherited prefix, and note sibling branches.',
+    '',
+    '[Branch Metadata]',
+    `Parent session: ${parentLabel}`,
+    siblingLine,
+    '',
+    '[Inherited Prefix (Background Only)]',
+    data.inheritedText || '(none)',
+    '',
+    '[Branch Own Events (Primary Focus)]',
+    data.ownText || '(none)',
+  ]
+}
+
+/**
+ * 构建英文结构化回顾提示词。
+ * @param {{ text: string, inheritedText: string, ownText: string }} data
+ * @param {any} lineage
+ * @returns {string}
+ */
+function formatEnglishPrompt(data, lineage) {
+  const lines = [
+    'You are a session recap assistant helping a user quickly resume work after time away.',
+    'Output concise Markdown grounded strictly in the provided facts (no preamble, no fabrication), using these exact sections:',
+    "## What it's doing",
+    'Summarize the session goal in 1-3 sentences.',
+    '## Recent progress',
+    '3-8 bullet points with the most recent and important outcomes first.',
+    '## Open items',
+    'List unfinished work, unanswered questions, or pending decisions; write "None" if nothing remains open.',
+  ]
+  if (lineage.isFork) {
+    lines.push(...formatEnglishForkSection(data, lineage))
+    return lines.join('\n')
+  }
+  lines.push('', '[Session Transcript]', data.text || '(none)')
+  return lines.join('\n')
+}
+
+/**
+ * 构造持久化与响应共享的元信息对象。
+ * @param {any} snap
+ * @param {any} lineage
+ * @param {{ provider: string, model: string }} route
+ * @returns {object}
+ */
+function buildRecapMeta(snap, lineage, route) {
+  const events = snap.events
+  const latestSeq = events.at(-1)?.seq ?? -1
+  const parent = lineage.parent
+    ? { id: lineage.parent.id, title: lineage.parent.title ?? '' }
+    : null
+  const siblings = (lineage.siblings ?? []).map((s) => ({
+    id: s.id,
+    title: s.title ?? '',
+  }))
+  return {
+    generatedAt: Date.now(),
+    eventCount: events.length,
+    coveredSeq: latestSeq,
+    isFork: Boolean(lineage.isFork),
+    inheritedEventCount: snap.inheritedEventCount ?? 0,
+    parent,
+    siblings,
+    model: `${route.provider}/${route.model}`,
   }
 }
 
 /**
- * 注册 HTTP 路由。
+ * 根据语言设置与分叉状态生成最终提示词。
  */
-export function registerRecapRoutes(ctx, config) {
-  ctx.inject(['connection'], (child) => {
-    // 生成/获取回顾
-    child.connection.fetch.register({
-      path: '/api/session-relay/recap',
-      methods: ['POST'],
-      requestBody: 'streaming',
-      fetch: async (request) => {
-        try {
-          const body = await request.json()
-          const sessionId = body?.sessionId
-          if (typeof sessionId !== 'string') return badRequest('缺少 sessionId')
+function buildRecapPrompt(events, snap, lineage, opts) {
+  const data = buildTranscriptData(
+    events,
+    snap.inheritedEventCount ?? 0,
+    lineage.isFork,
+    opts.config,
+  )
+  const lang = resolveLanguage(opts.language, opts.config.language, data.text)
+  return lang === 'en' ? formatEnglishPrompt(data, lineage) : formatChinesePrompt(data, lineage)
+}
 
-          if (!body?.refresh) {
-            const saved = RECAP_STORE.get(sessionId)
-            if (saved) return jsonResponse({ ok: true, ...saved })
-          }
+/**
+ * 调用模型生成回顾 Markdown（只读会话，绝不向会话日志追加任何事件）。
+ * @param {any} ctx
+ * @param {{ sessionId: string, snap: any, config: any, store: any, signal: AbortSignal, language?: string }} opts
+ * @returns {Promise<object>}
+ */
+async function generateRecap(ctx, opts) {
+  const { sessionId, snap, config, store, signal, language } = opts
+  const events = Array.isArray(snap?.events) ? snap.events : []
+  if (events.length === 0) {
+    return { ok: false, code: 'empty_session', error: '会话没有内容' }
+  }
 
-          const result = await generateRecap(ctx, sessionId, config)
-          return jsonResponse(result)
-        } catch (error) {
-          return serverError(error)
-        }
-      },
+  const resolvedLineage = await getLineage(
+    ctx,
+    sessionId,
+    store.mapOf('lineage'),
+    config.maxSiblings,
+  )
+  const lineage = resolvedLineage ?? { isFork: false, parent: null, siblings: [] }
+
+  const route = await resolveLlmRoute(ctx, sessionId, config.model)
+  if (!route?.provider || !route?.model) {
+    return { ok: false, code: 'no_model', error: '没有可用的模型路由' }
+  }
+
+  const prompt = buildRecapPrompt(events, snap, lineage, { config, language })
+  return runRecapModel(ctx, { sessionId, snap, lineage, route, prompt, config, store, signal })
+}
+
+/**
+ * 执行流式模型调用并落盘。
+ * @param {any} ctx
+ * @param {any} params
+ * @returns {Promise<object>}
+ */
+async function runRecapModel(ctx, params) {
+  const { sessionId, snap, lineage, route, prompt, config, store, signal } = params
+  try {
+    const raw = await streamLlmText(ctx, {
+      provider: route.provider,
+      model: route.model,
+      prompt,
+      maxTokens: config.maxOutputTokens ?? 4096,
+      signal,
+      reasoningEffort: 'off',
     })
+    const markdown = typeof raw === 'string' ? raw.trim() : ''
+    if (!markdown) {
+      return { ok: false, code: 'empty_response', error: '模型没有返回内容' }
+    }
+    const meta = buildRecapMeta(snap, lineage, route)
+    await store.put('recaps', sessionId, { markdown, meta })
+    return { ok: true, cached: false, markdown, meta, newEventCount: 0, stale: false }
+  } catch (error) {
+    const code = typeof error?.code === 'string' && error.code ? error.code : 'llm_error'
+    return { ok: false, code, error: String(error?.message ?? error) }
+  }
+}
 
-    // 获取已保存的卡片
-    child.connection.fetch.register({
-      path: '/api/session-relay/recap/get',
-      methods: ['POST'],
-      requestBody: 'streaming',
-      fetch: async (request) => {
-        try {
-          const body = await request.json()
-          const sessionId = body?.sessionId
-          if (typeof sessionId !== 'string') return badRequest('缺少 sessionId')
+/**
+ * 执行受并发锁保护的回顾生成，并在失败时保留已有卡片。
+ * @param {any} ctx
+ * @param {any} opts
+ * @returns {Promise<Response>}
+ */
+async function runLockedRecap(ctx, opts) {
+  const { sessionId, snap, saved, freshness, config, store, inflight, request, language } = opts
+  if (inflight.has(sessionId)) {
+    const extra = saved ? { saved, ...freshness } : {}
+    return jsonResponse(
+      { ok: false, code: 'busy', error: '该会话正在生成回顾，请稍候', ...extra },
+      429,
+    )
+  }
 
-          const saved = RECAP_STORE.get(sessionId)
-          if (!saved) return jsonResponse({ ok: false, error: '没有保存的回顾' })
-          return jsonResponse({ ok: true, ...saved })
-        } catch (error) {
-          return serverError(error)
-        }
-      },
+  inflight.add(sessionId)
+  try {
+    const signal = buildRecapSignal(request.signal)
+    const result = await generateRecap(ctx, { sessionId, snap, config, store, signal, language })
+    if (!result.ok && saved) {
+      return jsonResponse({ ...result, saved, ...freshness }, 200)
+    }
+    return jsonResponse(result, 200)
+  } finally {
+    inflight.delete(sessionId)
+  }
+}
+
+/**
+ * 构建 POST /api/session-relay/recap 处理器。
+ */
+function createRecapHandler(ctx, config, store, inflight) {
+  return async (request) => {
+    const parsed = await parseSessionRequest(request)
+    if (parsed.error) return parsed.error
+    const { body, sessionId } = parsed
+
+    await store.ready
+    const snap = await readSessionLog(ctx, sessionId)
+    const currentEventCount = snap?.events?.length ?? 0
+    const saved = store.get('recaps', sessionId)
+    const freshness = computeFreshness(saved, currentEventCount)
+
+    if (!body.refresh && saved) {
+      return jsonResponse(
+        { ok: true, cached: true, markdown: saved.markdown, meta: saved.meta, ...freshness },
+        200,
+      )
+    }
+
+    return runLockedRecap(ctx, {
+      sessionId,
+      snap,
+      saved,
+      freshness,
+      config,
+      store,
+      inflight,
+      request,
+      language: body.language,
     })
+  }
+}
 
-    // 获取分叉树
-    child.connection.fetch.register({
-      path: '/api/session-relay/fork-tree',
-      methods: ['POST'],
-      requestBody: 'streaming',
-      fetch: async () => {
-        try {
-          const summaries = listSummaries(ctx)
-          const tree = buildForkTree(summaries)
-          return jsonResponse({ ok: true, tree })
-        } catch (error) {
-          return serverError(error)
-        }
-      },
+/**
+ * 构建 POST /api/session-relay/recap/get 处理器。
+ */
+function createRecapGetHandler(ctx, store) {
+  return async (request) => {
+    const parsed = await parseSessionRequest(request)
+    if (parsed.error) return parsed.error
+
+    await store.ready
+    const saved = store.get('recaps', parsed.sessionId)
+    const snap = await readSessionLog(ctx, parsed.sessionId)
+    const freshness = computeFreshness(saved, snap?.events?.length ?? 0)
+
+    if (saved) {
+      return jsonResponse(
+        { ok: true, exists: true, markdown: saved.markdown, meta: saved.meta, ...freshness },
+        200,
+      )
+    }
+    return jsonResponse({ ok: true, exists: false, ...freshness }, 200)
+  }
+}
+
+/**
+ * 迭代遍历分叉树，提取每个节点的深度与直接子节点列表。
+ * @param {any[]} tree
+ * @returns {Map<string, { depth: number, childrenIds: string[] }>}
+ */
+function collectTreeMeta(tree) {
+  const treeMeta = new Map()
+  const stack = Array.isArray(tree) ? tree.map((node) => ({ node, depth: node?.depth ?? 0 })) : []
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()
+    if (!node || typeof node.id !== 'string') continue
+    const children = Array.isArray(node.children) ? node.children : []
+    treeMeta.set(node.id, {
+      depth: typeof node.depth === 'number' ? node.depth : depth,
+      childrenIds: children.map((c) => c.id),
     })
+    for (const child of children) {
+      stack.push({ node: child, depth: depth + 1 })
+    }
+  }
+  return treeMeta
+}
+
+/**
+ * 索引摘要表与同父分组，供 byId 查询复用。
+ */
+function indexSummaries(summaries) {
+  const summaryById = new Map()
+  const siblingsByParent = new Map()
+  for (const s of summaries) {
+    if (!s || typeof s.id !== 'string') continue
+    summaryById.set(s.id, s)
+    if (!s.parentSession) continue
+    const list = siblingsByParent.get(s.parentSession) ?? []
+    list.push(s.id)
+    siblingsByParent.set(s.parentSession, list)
+  }
+  return { summaryById, siblingsByParent }
+}
+
+/**
+ * 判断一条摘要记录是否代表分叉会话（含孤儿分叉与 seeded 分叉）。
+ */
+function isSummaryFork(s, parentId) {
+  if (s.isFork || parentId || s.isSeeded) return true
+  return typeof s.inheritedEventCount === 'number' && s.inheritedEventCount > 0
+}
+
+/**
+ * 解析父会话标题与同父兄弟数。
+ */
+function resolveParentStats(parentId, index) {
+  if (!parentId) return { parentTitle: null, siblingCount: 0 }
+  const parentSummary = index.summaryById.get(parentId)
+  const siblings = index.siblingsByParent.get(parentId)
+  return {
+    parentTitle: parentSummary ? (parentSummary.title ?? '') : null,
+    siblingCount: siblings ? Math.max(0, siblings.length - 1) : 0,
+  }
+}
+
+/**
+ * 构造单条平铺血缘索引项。
+ */
+function buildLookupEntry(s, index, treeMeta) {
+  const parentId = s.parentSession ?? null
+  const { parentTitle, siblingCount } = resolveParentStats(parentId, index)
+  const meta = treeMeta.get(s.id) ?? { depth: 0, childrenIds: [] }
+  return {
+    id: s.id,
+    title: s.title ?? '',
+    parentId,
+    parentTitle,
+    isFork: isSummaryFork(s, parentId),
+    depth: meta.depth,
+    siblingCount,
+    childrenIds: meta.childrenIds,
+  }
+}
+
+/**
+ * 从会话摘要与分叉树构建平铺索引 byId（保留孤儿分叉标记与同父兄弟计数）。
+ * @param {any[]} summaries
+ * @param {any[]} tree
+ * @returns {Record<string, object>}
+ */
+function buildForkLookup(summaries, tree) {
+  const index = indexSummaries(summaries)
+  const treeMeta = collectTreeMeta(tree)
+  const byId = {}
+  for (const [id, s] of index.summaryById) {
+    byId[id] = buildLookupEntry(s, index, treeMeta)
+  }
+  return byId
+}
+
+/**
+ * 构建 POST /api/session-relay/fork-tree 处理器。
+ */
+function createForkTreeHandler(ctx, store) {
+  return async () => {
+    await store.ready
+    const summaries = (await listSessionSummaries(ctx, store.mapOf('lineage'))) ?? []
+    const tree = buildForkTree(summaries)
+    const byId = buildForkLookup(summaries, tree)
+    return jsonResponse({ ok: true, tree, byId }, 200)
+  }
+}
+
+/**
+ * 将路由处理器包装为兜底返回 500 JSON 的安全函数。
+ */
+function wrapSafeHandler(handler) {
+  return async (request) => {
+    try {
+      return await handler(request)
+    } catch (error) {
+      return jsonResponse(
+        { ok: false, code: 'internal_error', error: String(error?.message ?? error) },
+        500,
+      )
+    }
+  }
+}
+
+/**
+ * 在 connection.fetch 上注册单条路由，并把卸载函数挂入 ctx.effect。
+ */
+function registerStreamingRoute(ctx, path, handler) {
+  const fetchApi = ctx.connection?.fetch
+  if (!fetchApi || typeof fetchApi.register !== 'function') return
+  const route = {
+    path,
+    methods: ['POST'],
+    requestBody: 'streaming',
+    fetch: wrapSafeHandler(handler),
+  }
+  const dispose = fetchApi.register(route)
+  if (typeof ctx.effect === 'function' && typeof dispose === 'function') {
+    ctx.effect(
+      () => () => {
+        void Promise.resolve(dispose()).catch(() => {})
+      },
+      `session-relay: POST ${path}`,
+    )
+  }
+}
+
+/**
+ * 获取可用的 connection 服务作用域。
+ */
+function withConnection(ctx, fn) {
+  if (ctx.connection?.fetch) {
+    fn(ctx)
+    return
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['connection'], (child) => fn(child))
+  }
+}
+
+/**
+ * 注册回顾与分叉树 HTTP 路由（遵循 features 开关）。
+ * @param {any} ctx Host context
+ * @param {any} config 插件配置
+ * @param {any} store 持久化存储实例
+ */
+export function registerRecapRoutes(ctx, config, store) {
+  const recapEnabled = config?.features?.recap !== false
+  const forkEnabled = config?.features?.fork !== false
+  if (!recapEnabled && !forkEnabled) return
+
+  const inflight = new Set()
+  withConnection(ctx, (host) => {
+    if (recapEnabled) {
+      registerStreamingRoute(
+        host,
+        '/api/session-relay/recap',
+        createRecapHandler(ctx, config, store, inflight),
+      )
+      registerStreamingRoute(
+        host,
+        '/api/session-relay/recap/get',
+        createRecapGetHandler(ctx, store),
+      )
+    }
+    if (forkEnabled) {
+      registerStreamingRoute(
+        host,
+        '/api/session-relay/fork-tree',
+        createForkTreeHandler(ctx, store),
+      )
+    }
   })
 }

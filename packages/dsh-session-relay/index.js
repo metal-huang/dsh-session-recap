@@ -1,20 +1,29 @@
 /**
  * Host half of the session-relay plugin.
  *
- * 三个功能模块：
- * - fork/lineage-host：血缘读取（只读）
- * - fork/rename：分支自动起名
- * - recap/host：回顾卡片生成与持久化
+ * 三个职责：
+ * - shared/host_utils：持久化存储与模型调用适配
+ * - fork/rename：分支血缘记录与分支自动起名
+ * - recap/host：回顾卡片生成、新鲜度计算与分叉树查询路由
  */
 
-import { registerAutoRename } from './src/fork/rename.mjs'
+import { openRelayStore } from './src/shared/host_utils.mjs'
+import { registerForkTracking } from './src/fork/rename.mjs'
 import { registerRecapRoutes } from './src/recap/host.mjs'
 
 export const name = '@local/dsh-session-relay'
+export const inject = ['connection']
 
 const DEFAULTS = {
+  features: {
+    fork: true,
+    recap: true,
+  },
   autoRename: true,
   autoRenameUserMessages: 2,
+  autoRenameMaxChars: 16,
+  autoRecap: true,
+  autoRecapIdleMinutes: 3,
   maxTranscriptChars: 60000,
   maxEventChars: 1500,
   maxSiblings: 5,
@@ -23,17 +32,38 @@ const DEFAULTS = {
   model: null,
 }
 
+/**
+ * 合并用户配置与默认值（保留嵌套 features 开关）。
+ * @param {any} config 插件配置
+ * @returns {typeof DEFAULTS}
+ */
 function resolveConfig(config) {
-  return { ...DEFAULTS, ...config }
+  const raw = config && typeof config === 'object' ? config : {}
+  const rawFeatures = raw.features && typeof raw.features === 'object' ? raw.features : {}
+  return {
+    ...DEFAULTS,
+    ...raw,
+    features: {
+      ...DEFAULTS.features,
+      ...rawFeatures,
+    },
+  }
 }
 
 /**
  * Mount the Host half.
- * @param ctx - Host context.
- * @param config - Plugin config from cordis.patch.yml.
+ * @param {any} ctx - Host context.
+ * @param {any} config - Plugin config from cordis.patch.yml.
  */
 export function apply(ctx, config) {
   const cfg = resolveConfig(config)
-  if (cfg.autoRename) registerAutoRename(ctx, cfg)
-  registerRecapRoutes(ctx, cfg)
+  if (!cfg.features.fork && !cfg.features.recap) return
+
+  const store = openRelayStore(ctx)
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => store.close(), 'session-relay: store')
+  }
+
+  if (cfg.features.fork) registerForkTracking(ctx, cfg, store)
+  if (cfg.features.recap || cfg.features.fork) registerRecapRoutes(ctx, cfg, store)
 }

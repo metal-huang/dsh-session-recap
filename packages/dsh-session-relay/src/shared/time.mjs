@@ -1,20 +1,31 @@
 /**
- * 格式化相对时间。
+ * 格式化相对时间（浏览器安全：零 `node:*` 导入，零本地依赖）。
  * @param {number} timestamp 时间戳（ms）
- * @param {number} now 当前时间戳（ms）
- * @returns {string} 如「3 天前」「2 小时前」「刚刚」
+ * @param {number} [now=Date.now()] 当前时间戳（ms）
+ * @param {'zh' | 'en' | string} [locale='zh'] 语言代码
+ * @returns {string} 如「3 天前」「2 小时前」「刚刚」或「3d ago」「2h ago」「just now」
  */
-export function relativeTime(timestamp, now = Date.now()) {
+
+const UNITS = [
+  { ms: 86_400_000, zh: ' 天前', en: 'd ago' },
+  { ms: 3_600_000, zh: ' 小时前', en: 'h ago' },
+  { ms: 60_000, zh: ' 分钟前', en: 'm ago' },
+]
+
+const JUST_NOW = { zh: '刚刚', en: 'just now' }
+
+function normalizeLang(locale) {
+  return typeof locale === 'string' && locale.toLowerCase().startsWith('en') ? 'en' : 'zh'
+}
+
+export function relativeTime(timestamp, now = Date.now(), locale = 'zh') {
+  const lang = normalizeLang(locale)
   const diff = now - timestamp
-  if (diff < 0) return '刚刚'
+  if (!Number.isFinite(diff) || diff < 0) return JUST_NOW[lang]
 
-  const seconds = Math.floor(diff / 1000)
-  const minutes = Math.floor(seconds / 60)
-  const hours = Math.floor(minutes / 60)
-  const days = Math.floor(hours / 24)
-
-  if (days > 0) return `${days} 天前`
-  if (hours > 0) return `${hours} 小时前`
-  if (minutes > 0) return `${minutes} 分钟前`
-  return '刚刚'
+  for (const unit of UNITS) {
+    const count = Math.floor(diff / unit.ms)
+    if (count > 0) return `${count}${unit[lang]}`
+  }
+  return JUST_NOW[lang]
 }
