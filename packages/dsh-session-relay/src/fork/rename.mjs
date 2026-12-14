@@ -543,7 +543,8 @@ async function inferCreatedParent(ctx, targetSnap, store) {
   const candidates = []
   for (const s of eligible) {
     const snap = await readSessionLog(ctx, s.id)
-    if (snap) candidates.push(snap)
+    if (!snap) return null
+    candidates.push(snap)
   }
   return inferParentId(targetSnap, candidates) ?? null
 }

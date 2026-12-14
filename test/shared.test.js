@@ -429,6 +429,40 @@ test('listSessionSummaries does not negatively cache when any candidate readSess
   assert.equal(second.find((s) => s.id === 'orphan')?.parentSession, 'root')
 })
 
+test('listSessionSummaries skips inference when a closer candidate read fails instead of picking an older ancestor', async () => {
+  const e0 = makeUserEvent(0, 'root q')
+  const e1 = makeAssistantEvent(1, 'root a', true)
+  const e2 = makeUserEvent(2, 'mid q')
+  const records = [
+    { header: { id: 'root', createdAt: 100, isSeeded: false } },
+    { header: { id: 'mid', createdAt: 200, isSeeded: true } },
+    { header: { id: 'child', createdAt: 300, isSeeded: true } },
+  ]
+  const logs = {
+    root: { session: records[0].header, inheritedEventCount: 0, events: [e0, e1, e2] },
+    mid: { session: records[1].header, inheritedEventCount: 2, events: [e0, e1, e2] },
+    child: {
+      session: records[2].header,
+      inheritedEventCount: 3,
+      events: [e0, e1, e2, makeUserEvent(3, 'child own')],
+    },
+  }
+  let failMidRead = true
+  const ctx = makeQueryCtx(records, logs, (id) => {
+    if (id === 'mid' && failMidRead) throw new Error('transient mid IO error')
+    return logs[id]
+  })
+
+  // While mid fails, child must NOT mis-select root and must NOT be negatively cached.
+  const first = await listSessionSummaries(ctx)
+  assert.equal(first.find((s) => s.id === 'child')?.parentSession, undefined)
+
+  // Once mid recovers on unchanged corpus, child resolves to mid (not root).
+  failMidRead = false
+  const second = await listSessionSummaries(ctx)
+  assert.equal(second.find((s) => s.id === 'child')?.parentSession, 'mid')
+})
+
 test('readSessionLog, readAuthoritativeTitle, listSessionSummaries, and getLineage integrate', async () => {
   const shared = [makeUserEvent(0, 'start'), makeAssistantEvent(1, 'ack', true)]
   const mainExtra = makeUserEvent(2, 'main progress')

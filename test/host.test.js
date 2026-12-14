@@ -1001,3 +1001,52 @@ test('deduplicates concurrent fork-tree requests into a single session list scan
   assert.equal(res1.data.byId['c-dedup'].parentId, 'p-dedup')
   assert.equal(res2.data.byId['c-dedup'].parentId, 'p-dedup')
 })
+
+test('does not persist wrong ancestor on session/created when a closer candidate read fails transiently', async () => {
+  const e0 = userMsg(0, '根问题')
+  const e1 = assistantMsg(1, '根回答')
+  const e2 = userMsg(2, '中间分支问题')
+  const root = makeSession('root-p1', {
+    title: '根会话',
+    createdAt: 100,
+    events: [e0, e1, e2],
+  })
+  const mid = makeSession('mid-p1', {
+    title: '中分支',
+    createdAt: 200,
+    isSeeded: true,
+    inheritedEventCount: 2,
+    events: [e0, e1, e2],
+  })
+  const child = makeSession('child-p1', {
+    title: '子分支',
+    createdAt: 300,
+    isSeeded: true,
+    inheritedEventCount: 3,
+    events: [e0, e1, e2, userMsg(3, '子分支消息')],
+  })
+  const ctx = createMockCtx({ sessions: [root, mid, child] })
+
+  let failMid = true
+  const origLiveGet = ctx.sessions.get
+  ctx.sessions.get = (id) => (id === 'mid-p1' ? undefined : origLiveGet(id))
+  const origRead = ctx.sessionQuery.readSession
+  ctx.sessionQuery.readSession = async (id) => {
+    if (id === 'mid-p1' && failMid) throw new Error('transient read error')
+    return origRead(id)
+  }
+
+  apply(ctx, {})
+  ctx.emit('session/created', child)
+  await flushAsync()
+
+  // During failure, fork-tree must not freeze root-p1 as child-p1's parent.
+  const duringFailure = await postJson(ctx, '/api/session-relay/fork-tree', {})
+  assert.equal(duringFailure.data.byId['child-p1'].parentId, null)
+
+  // After mid-p1 read recovers, child-p1 resolves to mid-p1 (not root-p1).
+  failMid = false
+  const afterRecovery = await postJson(ctx, '/api/session-relay/fork-tree', {})
+  assert.equal(afterRecovery.data.byId['child-p1'].parentId, 'mid-p1')
+  assert.equal(afterRecovery.data.byId['mid-p1'].parentId, 'root-p1')
+})

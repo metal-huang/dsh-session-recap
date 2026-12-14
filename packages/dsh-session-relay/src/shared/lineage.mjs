@@ -469,24 +469,35 @@ function filterInferenceTargets(summaries, negCache, stamp) {
 }
 
 /**
- * 将推断出的父会话写回摘要；仅当本轮全部日志读取均成功时，才把仍无法解析的孤儿写入负向缓存。
- * 任一 `readSessionLog` 失败时跳过写负向缓存，以便存储恢复后下次调用自动重试。
+ * 判断是否存在早于或等于目标创建时间的候选日志读取失败。
+ * 若候选集不完整，禁止用残缺候选集误选较远祖先，也禁止写入负向缓存。
+ * @param {Array<{ id: string, createdAt: number }>} failedReads
+ * @param {{ id: string, createdAt: number }} item
+ * @returns {boolean}
+ */
+function hasIncompleteCandidates(failedReads, item) {
+  return failedReads.some((s) => s.id !== item.id && s.createdAt <= item.createdAt)
+}
+
+/**
+ * 将推断出的父会话写回摘要；若目标的候选日志存在读取失败，跳过推断与负向缓存以免误选较远祖先。
  * @param {Array<any>} targets
  * @param {Array<any>} snaps
- * @param {{ negCache: Map<string, { stamp: string, inheritedEventCount: number }> | undefined, stamp: string, allReadsSucceeded: boolean }} cacheCtx
+ * @param {{ negCache: Map<string, { stamp: string, inheritedEventCount: number }> | undefined, stamp: string, failedReads: Array<{ id: string, createdAt: number }> }} cacheCtx
  */
 function applyInferredParents(targets, snaps, cacheCtx) {
-  const { negCache, stamp, allReadsSucceeded } = cacheCtx
+  const { negCache, stamp, failedReads } = cacheCtx
   const snapById = new Map(snaps.map((snap) => [snap.id, snap]))
   for (const item of targets) {
     const snap = snapById.get(item.id)
     if (!snap) continue
     item.inheritedEventCount = snap.inheritedEventCount
+    if (hasIncompleteCandidates(failedReads, item)) continue
     const parentId = inferParentId(snap, snaps)
     if (parentId) {
       item.parentSession = parentId
       if (negCache) negCache.delete(item.id)
-    } else if (negCache && allReadsSucceeded) {
+    } else if (negCache) {
       negCache.set(item.id, { stamp, inheritedEventCount: snap.inheritedEventCount })
     }
   }
@@ -495,7 +506,7 @@ function applyInferredParents(targets, snaps, cacheCtx) {
 /**
  * 为缺失 `parentSession` 的 seeded 会话按需读取日志并推断直接父会话。
  * 同一语料指纹下已判定无法解析的孤儿 fork 直接命中负向缓存，避免重复全量扫描；
- * 若本轮存在任何日志读取失败，则不写负向缓存以允许后续重试。
+ * 若候选日志存在读取失败，则跳过推断与负向缓存以防止误选较远祖先并在恢复后自动重试。
  * @param {any} ctx
  * @param {Array<any>} summaries
  * @returns {Promise<void>}
@@ -516,10 +527,10 @@ async function recoverMissingParents(ctx, summaries) {
   }
   const toRead = summaries.filter((s) => targetIds.has(s.id) || s.createdAt <= maxTargetTime)
   const rawSnaps = await mapWithLimit(toRead, DEFAULT_CONCURRENCY, (s) => readSessionLog(ctx, s.id))
-  const allReadsSucceeded = rawSnaps.every(Boolean)
+  const failedReads = toRead.filter((_, i) => !rawSnaps[i])
   const snaps = rawSnaps.filter(Boolean)
 
-  applyInferredParents(needInference, snaps, { negCache, stamp, allReadsSucceeded })
+  applyInferredParents(needInference, snaps, { negCache, stamp, failedReads })
 }
 
 /**
