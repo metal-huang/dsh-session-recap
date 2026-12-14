@@ -1,4 +1,28 @@
 /* global document */
+async function openRowMenu(page, row) {
+  await row.hover()
+  await page.waitForTimeout(300)
+  const rowButtons = row.locator('button')
+  const btnCount = await rowButtons.count()
+  for (let i = btnCount - 1; i >= 0; i -= 1) {
+    const b = rowButtons.nth(i)
+    if (await b.isVisible()) {
+      const hasPopup = await b.getAttribute('aria-haspopup')
+      const label = (await b.getAttribute('aria-label')) ?? ''
+      if (hasPopup === 'menu' || /更多|菜单|more|menu/i.test(label)) {
+        await b.click()
+        await page.waitForTimeout(400)
+        return
+      }
+    }
+  }
+  const fallback = row.locator('button[aria-haspopup="menu"], button').first()
+  if ((await fallback.count()) > 0) {
+    await fallback.click({ force: true })
+    await page.waitForTimeout(400)
+  }
+}
+
 // 真实 DSH 浏览器端到端验证：回顾按钮 + 浮层 Markdown 卡片 + 新鲜度置灰 + 侧栏菜单入口 + Fork 血缘嵌套与自动起名。
 export default async function relayE2e({ page, h, expect }) {
   const consoleErrors = []
@@ -58,30 +82,7 @@ export default async function relayE2e({ page, h, expect }) {
   // 4. 在侧栏找到该会话行，打开「…」菜单，验证「回顾会话」入口并测试 Fork
   const sessionRow = page.locator('[data-row-key^="session:"]').first()
   await sessionRow.waitFor({ state: 'visible', timeout: 15_000 })
-  await sessionRow.hover()
-  await page.waitForTimeout(300)
-
-  const menuTrigger = sessionRow.locator('button[aria-haspopup="menu"], button').first()
-  // 找该行右侧的 ... 菜单按钮（hover 后可见）
-  const rowButtons = sessionRow.locator('button')
-  const btnCount = await rowButtons.count()
-  let menuOpened = false
-  for (let i = btnCount - 1; i >= 0; i -= 1) {
-    const b = rowButtons.nth(i)
-    if (await b.isVisible()) {
-      const hasPopup = await b.getAttribute('aria-haspopup')
-      const label = (await b.getAttribute('aria-label')) ?? ''
-      if (hasPopup === 'menu' || /更多|菜单|more|menu/i.test(label)) {
-        await b.click()
-        menuOpened = true
-        break
-      }
-    }
-  }
-  if (!menuOpened && (await menuTrigger.count()) > 0) {
-    await menuTrigger.click({ force: true })
-  }
-  await page.waitForTimeout(400)
+  await openRowMenu(page, sessionRow)
 
   const menuRecap = page.locator('[data-dsh-relay-menu-recap]').first()
   await menuRecap.waitFor({ state: 'visible', timeout: 10_000 })
@@ -96,21 +97,8 @@ export default async function relayE2e({ page, h, expect }) {
   await page.waitForTimeout(300)
   expect((await card.count()) === 0, '从菜单打开的回顾卡片按 Esc 应关闭')
 
-  // 5. 触发真实 DSH Fork（打开同一菜单点 Fork/分叉）并验证分叉嵌套、折叠/展开与 2 条消息自动起名
-  await sessionRow.hover()
-  await page.waitForTimeout(300)
-  for (let i = (await rowButtons.count()) - 1; i >= 0; i -= 1) {
-    const b = rowButtons.nth(i)
-    if (await b.isVisible()) {
-      const hasPopup = await b.getAttribute('aria-haspopup')
-      const label = (await b.getAttribute('aria-label')) ?? ''
-      if (hasPopup === 'menu' || /更多|菜单|more|menu/i.test(label)) {
-        await b.click()
-        break
-      }
-    }
-  }
-  await page.waitForTimeout(400)
+  // 5. 触发真实 DSH Fork（打开同一菜单点 Fork/分叉）并验证分叉嵌套、空父分支叉中叉与 2 条消息自动起名
+  await openRowMenu(page, sessionRow)
   const forkItem = page
     .locator('[role="menuitem"]')
     .filter({ hasText: /分支|分叉|Fork/i })
@@ -137,6 +125,24 @@ export default async function relayE2e({ page, h, expect }) {
   await toggleBtn.click()
   await childRow.waitFor({ state: 'visible', timeout: 5_000 })
   expect((await toggleBtn.getAttribute('aria-expanded')) === 'true', '再次点击后子分支应重新展开')
+
+  // 5b. 空父分支叉中叉：对尚无自有消息的 childRow 立即再次 Fork，验证孙分支深度=2 且挂在 childRow 下
+  await openRowMenu(page, childRow)
+  await forkItem.waitFor({ state: 'visible', timeout: 10_000 })
+  await forkItem.click()
+  await page.waitForFunction(
+    () => {
+      const children = [
+        ...document.querySelectorAll('[data-row-key^="session:"][data-dsh-relay-child="true"]'),
+      ]
+      return children.some((el) => el.style.getPropertyValue('--dsh-relay-depth').trim() === '2')
+    },
+    { timeout: 15_000 },
+  )
+  expect(
+    (await childRow.getAttribute('data-dsh-relay-parent')) === 'true',
+    '空父分支再次分叉后，childRow 应成为孙分支的直接父节点',
+  )
 
   // 点选子分支行并发送 2 条分支自身消息触发自动起名
   const initialForkTitle = (await childRow.innerText()).trim()

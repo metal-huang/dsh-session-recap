@@ -16,16 +16,25 @@ import {
   splitInheritedAndOwn,
 } from '../shared/extract.mjs'
 import {
+  clearInferenceCache,
   inferParentId,
   isOrdinaryFork,
   listSessionSummaries,
+  matchesPrefix,
+  prefixFingerprint,
   readAuthoritativeTitle,
   readSessionLog,
 } from '../shared/lineage.mjs'
-import { resolveLlmRoute, streamLlmText } from '../shared/host_utils.mjs'
+import {
+  jsonResponse,
+  MAX_REQUEST_BYTES,
+  readBoundedJson,
+  registerStreamingRoute,
+  resolveLlmRoute,
+  streamLlmText,
+} from '../shared/host_utils.mjs'
 
 const RENAME_TIMEOUT_MS = 30_000
-const FORK_TITLE_WINDOW_MS = 15_000
 const MAX_ACCEPTED_RAW_CHARS = 32
 const MAX_SAMPLE_MESSAGES = 6
 const MAX_SAMPLE_CHARS = 300
@@ -105,10 +114,28 @@ function escapeRegExp(text) {
 }
 
 /**
- * 严格判断标题是否匹配 DSH 自动递增的继承标题格式：
- * 仅当 `parentTitle` 已知非空，且 `title` 严格匹配 `<parentTitle> (N)` 或 `<parentTitle> (fork)` /
- * `<parentTitle> (fork N)`（不区分大小写）时返回 true。
- * 绝不放行纯 `parentTitle` 或父标题未知时的任意 `(N)`。
+ * 检查父标题以括号编号结尾时，子标题是否在同一基名上严格递增（如 `"Parent (1)"` → `"Parent (2)"`）。
+ * @param {string} cleanTitle
+ * @param {string} cleanParent
+ * @param {string} openParen
+ * @param {string} closeParen
+ * @returns {boolean}
+ */
+function matchesIncrementedCounter(cleanTitle, cleanParent, openParen, closeParen) {
+  const escOpen = escapeRegExp(openParen)
+  const escClose = escapeRegExp(closeParen)
+  const parentMatch = new RegExp(`^(.*)${escOpen}(\\d+)${escClose}$`).exec(cleanParent)
+  if (!parentMatch) return false
+  const childRe = new RegExp(`^${escapeRegExp(parentMatch[1])}${escOpen}(\\d+)${escClose}$`)
+  const childMatch = childRe.exec(cleanTitle)
+  return Boolean(childMatch && BigInt(childMatch[1]) > BigInt(parentMatch[2]))
+}
+
+/**
+ * 严格判断标题是否匹配 DSH `incrementedTitle` 或 `(fork)` 自动继承格式：
+ * - 必须存在已知非空 `parentTitle`，且 `title !== parentTitle`；
+ * - 接受 `<parentTitle> (N)` / `<parentTitle> （N）` / `<parentTitle> (fork)` / `<parentTitle> (fork N)`（不区分大小写）；
+ * - 若 `parentTitle` 自身以 `(M)` 或 `（M）` 结尾，接受同一基名且 `N > M` 的严格递增编号。
  *
  * @param {unknown} title 当前会话标题
  * @param {unknown} parentTitle 父会话权威标题
@@ -117,9 +144,16 @@ function escapeRegExp(text) {
 export function isInheritedForkTitle(title, parentTitle) {
   const cleanTitle = typeof title === 'string' ? title.trim() : ''
   const cleanParent = typeof parentTitle === 'string' ? parentTitle.trim() : ''
-  if (!cleanTitle || !cleanParent) return false
+  if (!cleanTitle || !cleanParent || cleanTitle === cleanParent) return false
+
   const escaped = escapeRegExp(cleanParent)
-  return new RegExp(`^${escaped} \\((?:\\d+|fork(?: \\d+)?)\\)$`, 'i').test(cleanTitle)
+  const directRe = new RegExp(`^${escaped} (?:\\(\\d+\\)|（\\d+）|\\(fork(?: \\d+)?\\))$`, 'i')
+  if (directRe.test(cleanTitle)) return true
+
+  return (
+    matchesIncrementedCounter(cleanTitle, cleanParent, '(', ')') ||
+    matchesIncrementedCounter(cleanTitle, cleanParent, '（', '）')
+  )
 }
 
 /**
@@ -214,16 +248,6 @@ async function generateBranchName(ctx, params) {
 }
 
 /**
- * 解析指定分叉会话的父会话权威标题（用于识别 DSH increaseTitle 自动继承标题）。
- */
-async function resolveParentTitle(ctx, sessionId, parentId, store) {
-  const effectiveParentId = parentId || store?.get?.('lineage', sessionId)?.parentId
-  if (!effectiveParentId) return undefined
-  const parentInfo = await readAuthoritativeTitle(ctx, effectiveParentId)
-  return parentInfo?.title
-}
-
-/**
  * 收集分叉切点之后本分支自己的 session/title 事件。
  */
 function collectOwnTitleEvents(events, inheritedEventCount) {
@@ -245,53 +269,35 @@ function findFirstOwnUserSeq(events, inheritedEventCount) {
 }
 
 /**
- * 校验单条标题事件的时间戳是否在分叉创建窗口内（若缺少时间戳则返回 true）。
- */
-function isWithinForkTitleWindow(titleEvent, header) {
-  if (typeof titleEvent?.time !== 'number' || typeof header?.createdAt !== 'number') return true
-  return Math.abs(titleEvent.time - header.createdAt) <= FORK_TITLE_WINDOW_MS
-}
-
-/**
- * 严格判定当前 user 来源标题是否属于 DSH 自动 increaseTitle（三条硬门槛全满足才放行）。
+ * 严格判定当前 user 来源标题是否属于经 `/api/session-relay/fork-meta` 权威登记的 DSH 自动继承标题。
+ * 零时间窗口启发式：仅当台账明确记为 `fork-inherited` 且文本/序号唯一吻合、且早于首条自有用户消息时放行。
  */
 function isStrictDshAutoTitle(params) {
-  const { title, parentTitle, ledger, events, header, inheritedEventCount } = params
-  if (!isInheritedForkTitle(title, parentTitle)) return false
+  const { title, ledger, events, inheritedEventCount } = params
+  if (ledger?.via !== 'fork-inherited' || ledger.title !== title) return false
 
   const ownTitleEvents = collectOwnTitleEvents(events, inheritedEventCount)
   if (ownTitleEvents.length !== 1) return false
 
   const singleEvent = ownTitleEvents[0]
-  if (singleEvent.seq >= findFirstOwnUserSeq(events, inheritedEventCount)) return false
-
-  const recordedInherited = ledger?.via === 'fork-inherited' && ledger.title === title
-  return recordedInherited || isWithinForkTitleWindow(singleEvent, header)
+  if (typeof ledger.eventSeq === 'number' && singleEvent.seq !== ledger.eventSeq) return false
+  return singleEvent.seq < findFirstOwnUserSeq(events, inheritedEventCount)
 }
 
 /**
- * 检查当前权威标题是否已被用户手动钉住（仅放行严格满足三条门槛的 DSH 自动继承标题）。
+ * 检查当前权威标题是否已被用户手动钉住（仅放行经 fork-meta 登记的唯一自动继承标题）。
  * @param {any} ctx
- * @param {{ sessionId: string, parentId?: string, events: any[], header: any, inheritedEventCount: number, store: any, state: any }} opts
+ * @param {{ sessionId: string, events: any[], inheritedEventCount: number, store: any, state: any }} opts
  * @returns {Promise<boolean>}
  */
 async function isUserPinnedTitle(ctx, opts) {
-  const { sessionId, parentId, events, header, inheritedEventCount, store, state } = opts
+  const { sessionId, events, inheritedEventCount, store, state } = opts
   const currentTitle = await readAuthoritativeTitle(ctx, sessionId)
   if (currentTitle?.source?.kind !== 'user') return false
 
   const title = currentTitle.title ?? ''
   const ledger = store?.get?.('titles', sessionId)
-  const parentTitle = await resolveParentTitle(ctx, sessionId, parentId, store)
-  const autoInherited = isStrictDshAutoTitle({
-    title,
-    parentTitle,
-    ledger,
-    events,
-    header,
-    inheritedEventCount,
-  })
-  if (autoInherited) return false
+  if (isStrictDshAutoTitle({ title, ledger, events, inheritedEventCount })) return false
 
   state.userPinned.set(sessionId, { title, via: 'user', at: Date.now() })
   state.processed.add(sessionId)
@@ -364,13 +370,10 @@ async function evaluateRenameCandidate(ctx, opts) {
   const identity = resolveForkIdentity(snap, session, lineageRec)
 
   if (!isOrdinaryForkIdentity(identity)) return { ok: false }
-  const parentId = identity.effectiveHeader.parentSession
   const events = resolveSessionEvents(snap, session)
   const pinned = await isUserPinnedTitle(ctx, {
     sessionId,
-    parentId,
     events,
-    header: identity.header,
     inheritedEventCount: identity.inheritedEventCount,
     store,
     state,
@@ -383,14 +386,7 @@ async function evaluateRenameCandidate(ctx, opts) {
     inheritedEventCount: identity.inheritedEventCount,
     config,
   })
-  return ready.ok
-    ? {
-        ...ready,
-        parentId,
-        header: identity.header,
-        inheritedEventCount: identity.inheritedEventCount,
-      }
-    : ready
+  return ready.ok ? { ...ready, inheritedEventCount: identity.inheritedEventCount } : ready
 }
 
 /**
@@ -458,9 +454,7 @@ async function runRenameUnderLock(ctx, opts) {
   const latestEvents = resolveSessionEvents(latestSnap, candidate.session)
   const pinnedAfterLlm = await isUserPinnedTitle(ctx, {
     sessionId,
-    parentId: candidate.parentId,
     events: latestEvents,
-    header: candidate.header,
     inheritedEventCount: candidate.inheritedEventCount,
     store,
     state,
@@ -597,62 +591,183 @@ async function resolveCreatedParentId(ctx, session, info, store) {
 }
 
 /**
- * 为刚创建的 fork 会话推断父会话 id 并持久化血缘记录。
+ * 判断 store 中是否已存在权威 explicit 血缘记录。
+ */
+function hasExplicitLineage(store, sessionId) {
+  const existing = store && typeof store.get === 'function' ? store.get('lineage', sessionId) : null
+  return Boolean(existing && existing.source === 'explicit')
+}
+
+/**
+ * 为刚创建的 fork 会话推断父会话 id 并持久化血缘记录（绝不覆盖已有的 explicit 记录）。
  * @param {any} ctx
  * @param {any} session
  * @param {any} store
  */
 async function recordCreatedLineage(ctx, session, store) {
   const info = extractCreatedForkInfo(session)
-  if (!info) return
+  if (!info || !store) return
 
-  await store?.ready
+  await store.ready
+  if (hasExplicitLineage(store, info.sessionId)) return
   const parentId = await resolveCreatedParentId(ctx, session, info, store)
-  await store?.put?.('lineage', info.sessionId, {
+  if (hasExplicitLineage(store, info.sessionId)) return
+  await store.put('lineage', info.sessionId, {
     parentId,
     inheritedEventCount: info.inheritedEventCount,
+    source: 'inferred',
     forkedAt: Date.now(),
   })
 }
 
 /**
- * 提取 session/title 事件的 `{ sessionId, title }`。
+ * 解析并校验 POST /api/session-relay/fork-meta 请求体。
  */
-function extractTitleEventInfo(session, event) {
-  const sessionId = extractSessionId(session)
-  const title = event?.data?.title
-  if (!sessionId || typeof title !== 'string' || !title.trim()) return undefined
-  return { sessionId, title }
+async function parseForkMetaBody(request) {
+  let body
+  try {
+    body = await readBoundedJson(request, MAX_REQUEST_BYTES)
+  } catch {
+    body = undefined
+  }
+  const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+  const parentId = typeof body?.parentId === 'string' ? body.parentId.trim() : ''
+  if (!sessionId || !parentId || sessionId === parentId) {
+    return {
+      error: jsonResponse(
+        { ok: false, code: 'invalid_request', error: '缺少合法的 sessionId 或 parentId' },
+        400,
+      ),
+    }
+  }
+  return { sessionId, parentId, increaseTitle: body.increaseTitle === true }
 }
 
 /**
- * 在普通 fork 尚无自有用户消息时，识别并登记唯一一条 DSH 自动追加的继承标题。
+ * 读取当前节点在持久化血缘表或会话头中的上一级父 id。
  */
-async function recordInheritedForkTitle(ctx, session, event, store) {
-  const info = extractTitleEventInfo(session, event)
-  if (!info || !store) return
+function nextParentIdOf(lineageMap, nodeId, snap) {
+  const rec = lineageMap ? lineageMap.get(nodeId) : undefined
+  if (rec && typeof rec.parentId === 'string' && rec.parentId) return rec.parentId
+  const headerParent = snap && snap.header ? snap.header.parentSession : undefined
+  return typeof headerParent === 'string' && headerParent ? headerParent : undefined
+}
 
-  await store.ready
-  if (store.get('titles', info.sessionId)) return
+/**
+ * 向上遍历血缘链，检测把 parentId 设为 sessionId 的父会话是否会成环。
+ */
+async function createsLineageCycle(ctx, opts) {
+  const { lineageMap, sessionId, parentId, parentSnap } = opts
+  const visited = new Set([sessionId])
+  let cur = parentId
+  let curSnap = parentSnap
+  while (cur) {
+    if (visited.has(cur)) return true
+    visited.add(cur)
+    cur = nextParentIdOf(lineageMap, cur, curSnap)
+    curSnap = cur ? await readSessionLog(ctx, cur) : undefined
+  }
+  return false
+}
 
-  const snap = await readSessionLog(ctx, info.sessionId)
-  const identity = resolveForkIdentity(snap, session, store.get('lineage', info.sessionId))
-  if (!isOrdinaryForkIdentity(identity)) return
+/**
+ * 校验子会话继承前缀与候选父会话事件前缀是否吻合。
+ */
+function hasMatchingInheritedPrefix(childSnap, parentSnap) {
+  const inheritedCount = childSnap.inheritedEventCount ?? 0
+  if (inheritedCount <= 0) return true
+  const fp = prefixFingerprint(childSnap.events, inheritedCount)
+  return Boolean(fp && matchesPrefix(parentSnap.events, fp))
+}
 
-  const events = resolveSessionEvents(snap, session)
-  if (countUserMessagesAfterFork(events, identity.inheritedEventCount) !== 0) return
-  if (collectOwnTitleEvents(events, identity.inheritedEventCount).length > 1) return
-  if (!isWithinForkTitleWindow(event, identity.header)) return
+/**
+ * 校验 fork-meta 声称的父子会话快照是否真实合法（普通 fork、非 subagent 父会话、前缀吻合且无环）。
+ */
+async function validateForkMetaSnaps(ctx, params) {
+  const { sessionId, parentId, childSnap, parentSnap, store } = params
+  if (!childSnap || !parentSnap) return '目标会话或父会话不存在'
+  if (!isOrdinaryFork(childSnap.header, childSnap.inheritedEventCount)) {
+    return '目标会话不是普通分叉'
+  }
+  if (parentSnap.header?.origin === 'subagent') return '父会话不能是子代理'
+  if (!hasMatchingInheritedPrefix(childSnap, parentSnap)) return '父子会话继承前缀不匹配'
 
-  const parentId = identity.effectiveHeader.parentSession
-  const parentTitle = await resolveParentTitle(ctx, info.sessionId, parentId, store)
-  if (!isInheritedForkTitle(info.title, parentTitle)) return
+  const cyclic = await createsLineageCycle(ctx, {
+    lineageMap: store.mapOf('lineage'),
+    sessionId,
+    parentId,
+    parentSnap,
+  })
+  return cyclic ? '检测到非法血缘环' : null
+}
 
-  await store.put('titles', info.sessionId, {
-    title: info.title,
+/**
+ * 在 fork-meta 确认 `increaseTitle === true` 后，校验并记录唯一的 `fork-inherited` 标题台账。
+ */
+async function maybeRecordForkInheritedTitle(ctx, params) {
+  const { sessionId, parentId, childSnap, store } = params
+  if (store.get('titles', sessionId)) return false
+
+  const inheritedCount = childSnap.inheritedEventCount ?? 0
+  const ownTitleEvents = collectOwnTitleEvents(childSnap.events, inheritedCount)
+  if (ownTitleEvents.length !== 1) return false
+
+  const single = ownTitleEvents[0]
+  if (single.seq >= findFirstOwnUserSeq(childSnap.events, inheritedCount)) return false
+
+  const title = single.data?.title
+  if (typeof title !== 'string' || !title.trim()) return false
+  const parentTitle = (await readAuthoritativeTitle(ctx, parentId))?.title
+  if (!isInheritedForkTitle(title, parentTitle)) return false
+
+  await store.put('titles', sessionId, {
+    title,
     via: 'fork-inherited',
+    eventSeq: single.seq,
     at: Date.now(),
   })
+  getRuntimeState(ctx, store).processed.delete(sessionId)
+  return true
+}
+
+/**
+ * 构建 POST /api/session-relay/fork-meta 处理器：权威登记客户端发起的 fork 血缘与 increaseTitle 标记。
+ */
+function createForkMetaHandler(ctx, store) {
+  return async (request) => {
+    const parsed = await parseForkMetaBody(request)
+    if (parsed.error) return parsed.error
+    const { sessionId, parentId, increaseTitle } = parsed
+
+    await store.ready
+    const [childSnap, parentSnap] = await Promise.all([
+      readSessionLog(ctx, sessionId),
+      readSessionLog(ctx, parentId),
+    ])
+    const errMsg = await validateForkMetaSnaps(ctx, {
+      sessionId,
+      parentId,
+      childSnap,
+      parentSnap,
+      store,
+    })
+    if (errMsg) return jsonResponse({ ok: false, code: 'invalid_request', error: errMsg }, 400)
+
+    if (store.get('lineage', sessionId)?.source !== 'explicit') {
+      await store.put('lineage', sessionId, {
+        parentId,
+        inheritedEventCount: childSnap.inheritedEventCount ?? 0,
+        source: 'explicit',
+        at: Date.now(),
+      })
+      clearInferenceCache(ctx)
+    }
+
+    const recordedTitle = increaseTitle
+      ? await maybeRecordForkInheritedTitle(ctx, { sessionId, parentId, childSnap, store })
+      : false
+    return jsonResponse({ ok: true, parentId, recordedTitle }, 200)
+  }
 }
 
 /**
@@ -663,14 +778,10 @@ function isRenameTriggerEvent(event) {
 }
 
 /**
- * 处理单条 session/event 通知（登记继承标题或触发自动起名）。
+ * 处理单条 session/event 通知（触发自动起名检查，不记录猜测式标题台账）。
  */
 function onSessionEvent(ctx, state, config, store) {
   return (session, event) => {
-    if (event?.type === 'session/title') {
-      void recordInheritedForkTitle(ctx, session, event, store).catch(() => {})
-      return
-    }
     if (!isRenameTriggerEvent(event)) return
     const sessionId = extractSessionId(session)
     if (!sessionId) return
@@ -699,12 +810,19 @@ export function registerAutoRename(ctx, config, store) {
 }
 
 /**
- * 注册完整的分支追踪：session/created 血缘捕获 + 自动起名。
+ * 注册完整的分支追踪：POST /api/session-relay/fork-meta 权威血缘接口 + session/created 兜底捕获 + 自动起名。
  * @param {any} ctx Host context
  * @param {any} config 插件配置
  * @param {any} store 持久化存储
  */
 export function registerForkTracking(ctx, config, store) {
+  if (config?.features?.fork === false) return
+  registerStreamingRoute(
+    ctx,
+    '/api/session-relay/fork-meta',
+    createForkMetaHandler(ctx, store),
+    'session-relay: POST /api/session-relay/fork-meta',
+  )
   bindEventListener(
     ctx,
     'session/created',

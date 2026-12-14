@@ -593,10 +593,12 @@ test('respects features.fork and features.recap flags and cleans up via effect',
   assert.equal(ctxRecapOnly.routes.has('/api/session-relay/recap'), true)
   assert.equal(ctxRecapOnly.routes.has('/api/session-relay/recap/get'), true)
   assert.equal(ctxRecapOnly.routes.has('/api/session-relay/fork-tree'), false)
+  assert.equal(ctxRecapOnly.routes.has('/api/session-relay/fork-meta'), false)
   assert.equal(ctxRecapOnly.listeners.has('session/created'), false)
   assert.equal(ctxRecapOnly.listeners.has('session/event'), false)
 
   ctxRecapOnly.disposeAll()
+  await flushAsync(1)
   assert.equal(ctxRecapOnly.routes.size, 0)
 
   const ctxForkOnly = createMockCtx()
@@ -604,6 +606,7 @@ test('respects features.fork and features.recap flags and cleans up via effect',
   assert.equal(ctxForkOnly.routes.has('/api/session-relay/recap'), false)
   assert.equal(ctxForkOnly.routes.has('/api/session-relay/recap/get'), false)
   assert.equal(ctxForkOnly.routes.has('/api/session-relay/fork-tree'), true)
+  assert.equal(ctxForkOnly.routes.has('/api/session-relay/fork-meta'), true)
   assert.equal(ctxForkOnly.listeners.has('session/created'), true)
   assert.equal(ctxForkOnly.listeners.has('session/event'), true)
 
@@ -618,6 +621,7 @@ test('respects features.fork and features.recap flags and cleans up via effect',
   assert.equal(ctxDisabled.routes.has('/api/session-relay/recap'), false)
   assert.equal(ctxDisabled.routes.has('/api/session-relay/recap/get'), false)
   assert.equal(ctxDisabled.routes.has('/api/session-relay/fork-tree'), false)
+  assert.equal(ctxDisabled.routes.has('/api/session-relay/fork-meta'), false)
   assert.equal(ctxDisabled.listeners.size, 0)
 
   const cfgRes = await postJson(ctxDisabled, '/api/session-relay/config', {})
@@ -715,15 +719,26 @@ function titleEvent(seq, title, time = 210) {
   return { seq, time, type: 'session/title', data: { title, source: { kind: 'user' } } }
 }
 
-test('auto-renames genuine single DSH increaseTitle while protecting manual parent-like and re-renamed titles', async () => {
+test('auto-renames fork-meta recorded DSH increaseTitle while blocking unrecorded manual renames', async () => {
   assert.equal(isInheritedForkTitle('登录页排查 (1)', '登录页排查'), true)
+  assert.equal(isInheritedForkTitle('登录页排查 （1）', '登录页排查'), true)
   assert.equal(isInheritedForkTitle('登录页排查 (fork)', '登录页排查'), true)
   assert.equal(isInheritedForkTitle('登录页排查 (fork 2)', '登录页排查'), true)
+  assert.equal(isInheritedForkTitle('登录页排查 (2)', '登录页排查 (1)'), true)
+  assert.equal(isInheritedForkTitle('登录页排查（2）', '登录页排查（1）'), true)
+  assert.equal(isInheritedForkTitle('登录页排查 (1)', '登录页排查 (2)'), false)
+  assert.equal(isInheritedForkTitle('登录页排查 (1)', '登录页排查 (1)'), false)
   assert.equal(isInheritedForkTitle('登录页排查', '登录页排查'), false)
   assert.equal(isInheritedForkTitle('方案 (1)', undefined), false)
   assert.equal(isInheritedForkTitle('方案 (1)', '登录页排查'), false)
 
-  const parent = makeSession('p-ui', { title: '登录页排查', createdAt: 100 })
+  const rootEvt = {
+    seq: 0,
+    time: 100,
+    type: 'user/message',
+    data: { id: 'u0', source: { kind: 'user' }, content: [{ type: 'text', text: '继承问题' }] },
+  }
+  const parent = makeSession('p-ui', { title: '登录页排查', createdAt: 100, events: [rootEvt] })
   const dshTitleEvt = titleEvent(1, '登录页排查 (1)', 210)
   const uiFork = makeSession('f-ui-1', {
     title: '登录页排查 (1)',
@@ -731,39 +746,25 @@ test('auto-renames genuine single DSH increaseTitle while protecting manual pare
     isSeeded: true,
     createdAt: 200,
     inheritedEventCount: 1,
-    events: [userMsg(0, '继承问题'), dshTitleEvt],
+    events: [rootEvt, dshTitleEvt],
   })
-  const sameAsParent = makeSession('f-same-parent', {
-    title: '登录页排查',
+  // Kimi P0 #1 attack: NO fork-meta, user manually renamed to "登录页排查 (1)" 10ms after fork.
+  const manualFast = makeSession('f-manual-fast', {
+    title: '登录页排查 (1)',
     parentSession: 'p-ui',
-    createdAt: 205,
-    inheritedEventCount: 1,
-    events: [
-      userMsg(0, '继承'),
-      titleEvent(1, '登录页排查', 210),
-      userMsg(2, '一'),
-      userMsg(3, '二'),
-    ],
-  })
-  const unknownParentNum = makeSession('f-unknown-num', {
-    title: '方案 (1)',
     isSeeded: true,
-    createdAt: 206,
+    createdAt: 200,
     inheritedEventCount: 1,
-    events: [
-      userMsg(0, '继承'),
-      titleEvent(1, '方案 (1)', 210),
-      userMsg(2, '一'),
-      userMsg(3, '二'),
-    ],
+    events: [rootEvt, titleEvent(1, '登录页排查 (1)', 210), userMsg(2, '一'), userMsg(3, '二')],
   })
   const twiceRenamed = makeSession('f-twice-renamed', {
     title: '登录页排查 (2)',
     parentSession: 'p-ui',
+    isSeeded: true,
     createdAt: 207,
     inheritedEventCount: 1,
     events: [
-      userMsg(0, '继承'),
+      rootEvt,
       titleEvent(1, '登录页排查 (1)', 210),
       titleEvent(2, '登录页排查 (2)', 220),
       userMsg(3, '一'),
@@ -772,21 +773,24 @@ test('auto-renames genuine single DSH increaseTitle while protecting manual pare
   })
 
   const ctx = createMockCtx({
-    sessions: [parent, uiFork, sameAsParent, unknownParentNum, twiceRenamed],
+    sessions: [parent, uiFork, manualFast, twiceRenamed],
     titles: {
       'p-ui': { title: '登录页排查', source: { kind: 'provider' } },
       'f-ui-1': { title: '登录页排查 (1)', source: { kind: 'user' } },
-      'f-same-parent': { title: '登录页排查', source: { kind: 'user' } },
-      'f-unknown-num': { title: '方案 (1)', source: { kind: 'user' } },
+      'f-manual-fast': { title: '登录页排查 (1)', source: { kind: 'user' } },
       'f-twice-renamed': { title: '登录页排查 (2)', source: { kind: 'user' } },
     },
     llm: () => '## - "修复验证码校验 (1)"\n额外说明行不应保留',
   })
 
   apply(ctx, { autoRenameUserMessages: 2, autoRenameMaxChars: 16 })
-  ctx.emit('session/created', uiFork)
-  ctx.emit('session/event', uiFork, dshTitleEvt)
-  await flushAsync()
+  const metaRes = await postJson(ctx, '/api/session-relay/fork-meta', {
+    sessionId: 'f-ui-1',
+    parentId: 'p-ui',
+    increaseTitle: true,
+  })
+  assert.equal(metaRes.status, 200)
+  assert.deepEqual(metaRes.data, { ok: true, parentId: 'p-ui', recordedTitle: true })
 
   const m1 = userMsg(2, '排查登录页验证码接口 403')
   uiFork.events.push(m1)
@@ -797,17 +801,148 @@ test('auto-renames genuine single DSH increaseTitle while protecting manual pare
   const m2 = userMsg(3, '确认 token 过期时钟偏移')
   uiFork.events.push(m2)
   ctx.emit('session/event', uiFork, m2)
-  for (const protectedSession of [sameAsParent, unknownParentNum, twiceRenamed]) {
-    ctx.emit('session/event', protectedSession, { seq: 9, type: 'turn/end', data: {} })
-  }
+  ctx.emit('session/event', manualFast, { seq: 4, type: 'turn/end', data: {} })
+  ctx.emit('session/event', twiceRenamed, { seq: 5, type: 'turn/end', data: {} })
   await flushAsync()
 
   assert.equal(ctx.renameCalls.length, 1)
   assert.equal(ctx.renameCalls[0].sessionId, 'f-ui-1')
   assert.equal(ctx.renameCalls[0].title, '修复验证码校验')
-  assert.equal(ctx.titleMap.get('f-same-parent').title, '登录页排查')
-  assert.equal(ctx.titleMap.get('f-unknown-num').title, '方案 (1)')
+  assert.equal(ctx.titleMap.get('f-manual-fast').title, '登录页排查 (1)')
   assert.equal(ctx.titleMap.get('f-twice-renamed').title, '登录页排查 (2)')
+})
+
+test('upgrades empty-parent fork-of-fork lineage via fork-meta and auto-renames incremented chain titles', async () => {
+  const prefix = [
+    {
+      seq: 0,
+      time: 100,
+      type: 'user/message',
+      data: { id: 'p0', source: { kind: 'user' }, content: [{ type: 'text', text: '初始化任务' }] },
+    },
+    {
+      seq: 1,
+      time: 110,
+      type: 'assistant/message',
+      data: { id: 'p1', content: [{ type: 'text', text: '收到' }] },
+    },
+  ]
+  const root = makeSession('root', { title: '登录页排查', createdAt: 100, events: [...prefix] })
+  const forkA = makeSession('fork-A', {
+    title: '登录页排查 (1)',
+    isSeeded: true,
+    createdAt: 200,
+    inheritedEventCount: 2,
+    events: [...prefix, titleEvent(2, '登录页排查 (1)', 205)],
+  })
+  const forkB = makeSession('fork-B', {
+    title: '登录页排查 (2)',
+    isSeeded: true,
+    createdAt: 300,
+    inheritedEventCount: 2,
+    events: [...prefix, titleEvent(2, '登录页排查 (2)', 305)],
+  })
+
+  const ctx = createMockCtx({
+    sessions: [root, forkA, forkB],
+    titles: {
+      root: { title: '登录页排查', source: { kind: 'provider' } },
+      'fork-A': { title: '登录页排查 (1)', source: { kind: 'user' } },
+      'fork-B': { title: '登录页排查 (2)', source: { kind: 'user' } },
+    },
+    llm: () => '二次分叉专项调试',
+  })
+
+  apply(ctx, { autoRenameUserMessages: 2, autoRenameMaxChars: 16 })
+  // session/created runs first and speculatively infers 'root' for fork-B.
+  ctx.emit('session/created', forkA)
+  ctx.emit('session/created', forkB)
+  await flushAsync()
+
+  const metaA = await postJson(ctx, '/api/session-relay/fork-meta', {
+    sessionId: 'fork-A',
+    parentId: 'root',
+    increaseTitle: true,
+  })
+  assert.deepEqual(metaA.data, { ok: true, parentId: 'root', recordedTitle: true })
+
+  const metaB = await postJson(ctx, '/api/session-relay/fork-meta', {
+    sessionId: 'fork-B',
+    parentId: 'fork-A',
+    increaseTitle: true,
+  })
+  assert.deepEqual(metaB.data, { ok: true, parentId: 'fork-A', recordedTitle: true })
+
+  const treeRes = await postJson(ctx, '/api/session-relay/fork-tree', {})
+  assert.equal(treeRes.data.byId['fork-B'].parentId, 'fork-A')
+  assert.equal(treeRes.data.byId['fork-B'].depth, 2)
+
+  forkB.events.push(userMsg(3, '验证二级分支独立行为'), userMsg(4, '补充回归用例'))
+  ctx.emit('session/event', forkB, { seq: 5, type: 'turn/end', data: {} })
+  await flushAsync()
+
+  assert.equal(ctx.renameCalls.length, 1)
+  assert.equal(ctx.renameCalls[0].sessionId, 'fork-B')
+  assert.equal(ctx.renameCalls[0].title, '二次分叉专项调试')
+})
+
+test('fork-meta rejects missing fields, forged prefix, self-parent, and lineage cycles', async () => {
+  const eRoot = {
+    seq: 0,
+    time: 100,
+    type: 'user/message',
+    data: { id: 'e0', source: { kind: 'user' }, content: [{ type: 'text', text: '根消息' }] },
+  }
+  const eOther = {
+    seq: 0,
+    time: 105,
+    type: 'user/message',
+    data: { id: 'x0', source: { kind: 'user' }, content: [{ type: 'text', text: '无关消息' }] },
+  }
+  const parent = makeSession('p-val', { createdAt: 100, events: [eRoot] })
+  const unrelated = makeSession('p-other', { createdAt: 105, events: [eOther] })
+  const child = makeSession('c-val', {
+    isSeeded: true,
+    createdAt: 200,
+    inheritedEventCount: 1,
+    events: [eRoot],
+  })
+  const grandChild = makeSession('gc-val', {
+    isSeeded: true,
+    createdAt: 300,
+    inheritedEventCount: 1,
+    events: [eRoot],
+  })
+
+  const ctx = createMockCtx({ sessions: [parent, unrelated, child, grandChild] })
+  apply(ctx, { autoRename: false })
+
+  const missing = await postJson(ctx, '/api/session-relay/fork-meta', { sessionId: 'c-val' })
+  assert.equal(missing.status, 400)
+
+  const selfRef = await postJson(ctx, '/api/session-relay/fork-meta', {
+    sessionId: 'c-val',
+    parentId: 'c-val',
+  })
+  assert.equal(selfRef.status, 400)
+
+  const forged = await postJson(ctx, '/api/session-relay/fork-meta', {
+    sessionId: 'c-val',
+    parentId: 'p-other',
+  })
+  assert.equal(forged.status, 400)
+
+  const okEdge = await postJson(ctx, '/api/session-relay/fork-meta', {
+    sessionId: 'gc-val',
+    parentId: 'c-val',
+  })
+  assert.equal(okEdge.status, 200)
+
+  const cyclic = await postJson(ctx, '/api/session-relay/fork-meta', {
+    sessionId: 'c-val',
+    parentId: 'gc-val',
+  })
+  assert.equal(cyclic.status, 400)
 })
 
 test('acquires inFlight lock synchronously so concurrent checkAndRename calls invoke LLM once', async () => {

@@ -143,6 +143,11 @@ function selectBestParentId(targetSnap, candidateSnaps, fp) {
 
 /**
  * 为普通 fork 会话推断直接父会话 id。
+ *
+ * 离线仅凭日志的回退推断要求 `candidate.inheritedEventCount < fp.count`
+ * （DSH v4 中同切点兄弟与零自有事件父分支上的二次 fork 拥有完全相同的日志前缀；
+ * 在线场景下的空父分支二次 fork 由 `POST /api/session-relay/fork-meta` 显式写入 `lineage` 表）。
+ *
  * @param {{ id: string, header?: any, inheritedEventCount?: number, events?: any[] }} targetSnap
  * @param {Array<{ id: string, header?: any, inheritedEventCount?: number, events?: any[] }>} candidateSnaps
  * @returns {string | undefined}
@@ -464,31 +469,33 @@ function filterInferenceTargets(summaries, negCache, stamp) {
 }
 
 /**
- * 将推断出的父会话写回摘要，并将当前语料下仍无法解析的孤儿写入负向缓存。
+ * 将推断出的父会话写回摘要；仅当本轮全部日志读取均成功时，才把仍无法解析的孤儿写入负向缓存。
+ * 任一 `readSessionLog` 失败时跳过写负向缓存，以便存储恢复后下次调用自动重试。
  * @param {Array<any>} targets
  * @param {Array<any>} snaps
- * @param {Map<string, { stamp: string, inheritedEventCount: number }> | undefined} negCache
- * @param {string} stamp
+ * @param {{ negCache: Map<string, { stamp: string, inheritedEventCount: number }> | undefined, stamp: string, allReadsSucceeded: boolean }} cacheCtx
  */
-function applyInferredParents(targets, snaps, negCache, stamp) {
+function applyInferredParents(targets, snaps, cacheCtx) {
+  const { negCache, stamp, allReadsSucceeded } = cacheCtx
   const snapById = new Map(snaps.map((snap) => [snap.id, snap]))
   for (const item of targets) {
     const snap = snapById.get(item.id)
-    const inherited = snap ? snap.inheritedEventCount : item.inheritedEventCount
-    if (snap) item.inheritedEventCount = inherited
-    const parentId = snap ? inferParentId(snap, snaps) : undefined
+    if (!snap) continue
+    item.inheritedEventCount = snap.inheritedEventCount
+    const parentId = inferParentId(snap, snaps)
     if (parentId) {
       item.parentSession = parentId
       if (negCache) negCache.delete(item.id)
-    } else if (negCache) {
-      negCache.set(item.id, { stamp, inheritedEventCount: inherited })
+    } else if (negCache && allReadsSucceeded) {
+      negCache.set(item.id, { stamp, inheritedEventCount: snap.inheritedEventCount })
     }
   }
 }
 
 /**
  * 为缺失 `parentSession` 的 seeded 会话按需读取日志并推断直接父会话。
- * 同一语料指纹下已判定无法解析的孤儿 fork 直接命中负向缓存，避免重复全量扫描。
+ * 同一语料指纹下已判定无法解析的孤儿 fork 直接命中负向缓存，避免重复全量扫描；
+ * 若本轮存在任何日志读取失败，则不写负向缓存以允许后续重试。
  * @param {any} ctx
  * @param {Array<any>} summaries
  * @returns {Promise<void>}
@@ -508,11 +515,11 @@ async function recoverMissingParents(ctx, summaries) {
     if (item.createdAt > maxTargetTime) maxTargetTime = item.createdAt
   }
   const toRead = summaries.filter((s) => targetIds.has(s.id) || s.createdAt <= maxTargetTime)
-  const snaps = (
-    await mapWithLimit(toRead, DEFAULT_CONCURRENCY, (s) => readSessionLog(ctx, s.id))
-  ).filter(Boolean)
+  const rawSnaps = await mapWithLimit(toRead, DEFAULT_CONCURRENCY, (s) => readSessionLog(ctx, s.id))
+  const allReadsSucceeded = rawSnaps.every(Boolean)
+  const snaps = rawSnaps.filter(Boolean)
 
-  applyInferredParents(needInference, snaps, negCache, stamp)
+  applyInferredParents(needInference, snaps, { negCache, stamp, allReadsSucceeded })
 }
 
 /**

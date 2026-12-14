@@ -16,9 +16,11 @@ import {
   readSessionLog,
 } from '../shared/lineage.mjs'
 import {
+  drainOptionalJson,
   jsonResponse,
   MAX_REQUEST_BYTES,
   readBoundedJson,
+  registerStreamingRoute,
   resolveLlmRoute,
   streamLlmText,
 } from '../shared/host_utils.mjs'
@@ -98,24 +100,6 @@ async function parseSessionRequest(request) {
     }
   }
   return { body, sessionId }
-}
-
-/**
- * 排空并校验无需必填字段的 POST streaming 请求体，防止 DSH bridge 未消费请求流导致连接重置。
- * @param {Request} request
- * @returns {Promise<Response | null>}
- */
-async function drainOptionalJson(request) {
-  let body
-  try {
-    body = await readBoundedJson(request, MAX_REQUEST_BYTES)
-  } catch {
-    body = undefined
-  }
-  if (!body || typeof body !== 'object') {
-    return jsonResponse({ ok: false, code: 'invalid_request', error: '请求体非法' }, 400)
-  }
-  return null
 }
 
 /**
@@ -529,25 +513,31 @@ function buildForkLookup(summaries, tree) {
 }
 
 /**
+ * 构造配置路由响应体（提前归一化开关与默认值）。
+ */
+function buildConfigPayload(config) {
+  const features = config && typeof config === 'object' ? config.features : undefined
+  return {
+    ok: true,
+    features: {
+      fork: features?.fork !== false,
+      recap: features?.recap !== false,
+    },
+    autoRecap: config?.autoRecap !== false,
+    autoRecapIdleMinutes: config?.autoRecapIdleMinutes ?? 3,
+    language: config?.language ?? 'auto',
+  }
+}
+
+/**
  * 构建 POST /api/session-relay/config 处理器（始终暴露生效的功能开关与自动回顾配置）。
  */
 function createConfigHandler(config) {
+  const payload = buildConfigPayload(config)
   return async (request) => {
     const err = await drainOptionalJson(request)
     if (err) return err
-    return jsonResponse(
-      {
-        ok: true,
-        features: {
-          fork: config?.features?.fork !== false,
-          recap: config?.features?.recap !== false,
-        },
-        autoRecap: config?.autoRecap !== false,
-        autoRecapIdleMinutes: config?.autoRecapIdleMinutes ?? 3,
-        language: config?.language ?? 'auto',
-      },
-      200,
-    )
+    return jsonResponse(payload, 200)
   }
 }
 
@@ -581,58 +571,6 @@ function createForkTreeHandler(ctx, store) {
 }
 
 /**
- * 将路由处理器包装为兜底返回 500 JSON 的安全函数。
- */
-function wrapSafeHandler(handler) {
-  return async (request) => {
-    try {
-      return await handler(request)
-    } catch (error) {
-      return jsonResponse(
-        { ok: false, code: 'internal_error', error: String(error?.message ?? error) },
-        500,
-      )
-    }
-  }
-}
-
-/**
- * 在 connection.fetch 上注册单条路由，并把卸载函数挂入 ctx.effect。
- */
-function registerStreamingRoute(ctx, path, handler) {
-  const fetchApi = ctx.connection?.fetch
-  if (!fetchApi || typeof fetchApi.register !== 'function') return
-  const route = {
-    path,
-    methods: ['POST'],
-    requestBody: 'streaming',
-    fetch: wrapSafeHandler(handler),
-  }
-  const dispose = fetchApi.register(route)
-  if (typeof ctx.effect === 'function' && typeof dispose === 'function') {
-    ctx.effect(
-      () => () => {
-        void Promise.resolve(dispose()).catch(() => {})
-      },
-      `session-relay: POST ${path}`,
-    )
-  }
-}
-
-/**
- * 获取可用的 connection 服务作用域。
- */
-function withConnection(ctx, fn) {
-  if (ctx.connection?.fetch) {
-    fn(ctx)
-    return
-  }
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['connection'], (child) => fn(child))
-  }
-}
-
-/**
  * 注册配置、回顾与分叉树 HTTP 路由（config 始终暴露，其余路由遵循 features 开关）。
  * @param {any} ctx Host context
  * @param {any} config 插件配置
@@ -643,26 +581,16 @@ export function registerRecapRoutes(ctx, config, store) {
   const forkEnabled = config?.features?.fork !== false
 
   const inflight = new Set()
-  withConnection(ctx, (host) => {
-    registerStreamingRoute(host, '/api/session-relay/config', createConfigHandler(config))
-    if (recapEnabled) {
-      registerStreamingRoute(
-        host,
-        '/api/session-relay/recap',
-        createRecapHandler(ctx, config, store, inflight),
-      )
-      registerStreamingRoute(
-        host,
-        '/api/session-relay/recap/get',
-        createRecapGetHandler(ctx, store),
-      )
-    }
-    if (forkEnabled) {
-      registerStreamingRoute(
-        host,
-        '/api/session-relay/fork-tree',
-        createForkTreeHandler(ctx, store),
-      )
-    }
-  })
+  registerStreamingRoute(ctx, '/api/session-relay/config', createConfigHandler(config))
+  if (recapEnabled) {
+    registerStreamingRoute(
+      ctx,
+      '/api/session-relay/recap',
+      createRecapHandler(ctx, config, store, inflight),
+    )
+    registerStreamingRoute(ctx, '/api/session-relay/recap/get', createRecapGetHandler(ctx, store))
+  }
+  if (forkEnabled) {
+    registerStreamingRoute(ctx, '/api/session-relay/fork-tree', createForkTreeHandler(ctx, store))
+  }
 }

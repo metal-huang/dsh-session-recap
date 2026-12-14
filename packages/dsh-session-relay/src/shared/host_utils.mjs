@@ -121,6 +121,81 @@ export function jsonResponse(data, status = 200) {
 }
 
 /**
+ * 排空并校验可选 JSON 请求体（空体或合法纯 JSON 对象返回 `null`，非法或超限返回 400 响应）。
+ * @param {Request} request
+ * @param {number} [maxBytes=MAX_REQUEST_BYTES]
+ * @returns {Promise<Response | null>}
+ */
+export async function drainOptionalJson(request, maxBytes = MAX_REQUEST_BYTES) {
+  try {
+    const body = await readBoundedJson(request, maxBytes)
+    if (body && typeof body === 'object') return null
+  } catch {}
+  return jsonResponse({ ok: false, code: 'invalid_request', error: '请求体非法' }, 400)
+}
+
+/**
+ * 在具备 `connection.fetch` 的宿主作用域上挂载流式 POST 路由并绑定 effect 释放器。
+ * @param {any} host
+ * @param {string} path
+ * @param {(request: Request) => Promise<Response>} safeHandler
+ * @param {string | undefined} label
+ * @returns {any}
+ */
+function mountStreamingRoute(host, path, safeHandler, label) {
+  const fetchApi = host?.connection?.fetch
+  if (!fetchApi || typeof fetchApi.register !== 'function') return undefined
+  const dispose = fetchApi.register({
+    path,
+    methods: ['POST'],
+    requestBody: 'streaming',
+    fetch: safeHandler,
+  })
+  if (typeof host.effect === 'function' && typeof dispose === 'function') {
+    host.effect(
+      () => () => {
+        void Promise.resolve()
+          .then(() => dispose())
+          .catch(() => {})
+      },
+      label ?? `session-relay: POST ${path}`,
+    )
+  }
+  return dispose
+}
+
+/**
+ * 注册受保护的流式 POST HTTP 路由：未捕获异常自动转为 500 JSON，优先直挂 `ctx.connection.fetch`，
+ * 否则通过 `ctx.inject(['connection'], ...)` 挂载并绑定 `host.effect` 清理。
+ *
+ * @param {any} ctx Host context
+ * @param {string} path 路由路径
+ * @param {(request: Request) => Promise<Response> | Response} handler 请求处理器
+ * @param {string} [label] effect 调试标签
+ * @returns {any}
+ */
+export function registerStreamingRoute(ctx, path, handler, label) {
+  async function safeHandler(request) {
+    try {
+      return await handler(request)
+    } catch (error) {
+      const msg = error && error.message !== undefined ? error.message : error
+      return jsonResponse({ ok: false, code: 'internal_error', error: String(msg) }, 500)
+    }
+  }
+
+  if (ctx?.connection?.fetch) {
+    return mountStreamingRoute(ctx, path, safeHandler, label)
+  }
+  if (typeof ctx?.inject === 'function') {
+    return ctx.inject(['connection'], (child) => {
+      mountStreamingRoute(child, path, safeHandler, label)
+    })
+  }
+  return undefined
+}
+
+/**
  * 归一化模型路由对象。
  * @param {any} candidate
  * @returns {{ provider: string, model: string, reasoningEffort?: string } | undefined}

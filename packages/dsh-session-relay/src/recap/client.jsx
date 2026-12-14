@@ -12,7 +12,6 @@ const { useState, useEffect, useCallback, useRef, useSyncExternalStore } = React
 
 const DEFAULT_IDLE_MINUTES = 3
 const MIN_IDLE_MS = 1000
-const IDLE_STORAGE_KEY = 'dsh-session-relay.idleMs'
 const POPUP_SELECTOR = '[role="menu"], [role="listbox"], [role="alertdialog"], [role="dialog"]'
 const DEFAULT_BACKDROP_Z = 1200
 const DOC_POS_FOLLOWING = 4
@@ -122,21 +121,10 @@ async function postJson(apiFetch, endpoint, payload, signal) {
   }
 }
 
-function computeConfiguredIdleMs(autoRecapIdleMinutes) {
+function readIdleMs(autoRecapIdleMinutes) {
   const minutes = Number(autoRecapIdleMinutes ?? DEFAULT_IDLE_MINUTES)
   const safeMinutes = Number.isFinite(minutes) ? minutes : DEFAULT_IDLE_MINUTES
   return Math.max(MIN_IDLE_MS, safeMinutes * 60_000)
-}
-
-function readIdleMs(autoRecapIdleMinutes) {
-  try {
-    const raw = globalThis.localStorage?.getItem(IDLE_STORAGE_KEY)
-    if (raw !== null && raw !== undefined && raw !== '') {
-      const parsed = Number(raw)
-      if (Number.isFinite(parsed) && parsed > 0) return parsed
-    }
-  } catch {}
-  return computeConfiguredIdleMs(autoRecapIdleMinutes)
 }
 
 function extractErrorMessage(res, fallback) {

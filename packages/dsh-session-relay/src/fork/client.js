@@ -13,6 +13,8 @@ const COLLAPSED_STORAGE_KEY = 'dsh-session-relay.collapsedParents'
 const HEARTBEAT_INTERVAL_MS = 60_000
 const SYNC_DEBOUNCE_MS = 100
 const MAX_VISUAL_DEPTH = 4
+const FORK_META_TIMEOUT_MS = 1500
+const FORK_WRAPPED = Symbol('dsh-session-relay.forkWrapped')
 
 // ── Collapsed state persistence ─────────────────────────────────────────────
 
@@ -162,12 +164,13 @@ function createForkStore() {
 
 // ── Transport ───────────────────────────────────────────────────────────────
 
-function defaultForkPost(path, body) {
+function defaultForkPost(path, body, signal) {
   const transport = globalThis.__DSH_TRANSPORT__
   const init = {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   }
   return typeof transport?.fetch === 'function' ? transport.fetch(path, init) : fetch(path, init)
 }
@@ -181,6 +184,28 @@ async function fetchForkTree(apiFetch) {
     return normalizeForkPayload(data)
   } catch {
     return null
+  }
+}
+
+async function postForkMetaWithTimeout(apiFetch, payload, timeoutMs = FORK_META_TIMEOUT_MS) {
+  const run = typeof apiFetch === 'function' ? apiFetch : defaultForkPost
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  let timer = null
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      controller?.abort()
+      resolve()
+    }, timeoutMs)
+  })
+  const request = Promise.resolve()
+    .then(() => run('/api/session-relay/fork-meta', payload, controller?.signal))
+    .catch(() => {})
+  try {
+    await Promise.race([request, timeout])
+  } catch {
+    // Best-effort metadata sync; never block or fail sessions.fork().
+  } finally {
+    if (timer !== null) clearTimeout(timer)
   }
 }
 
@@ -555,6 +580,90 @@ function registerForkSlots(slots, store, t, onLeadingState) {
   )
 }
 
+function resolveSessionsService(targetCtx) {
+  try {
+    if (typeof targetCtx?.get === 'function') {
+      const svc = targetCtx.get('sessions')
+      if (svc) return svc
+    }
+    return targetCtx?.sessions
+  } catch {
+    return undefined
+  }
+}
+
+function disposeInjectHandle(handle) {
+  try {
+    if (typeof handle === 'function') handle()
+    else if (typeof handle?.dispose === 'function') handle.dispose()
+  } catch {}
+}
+
+function wrapSessionsFork(sessions, apiFetch, onMetaRecorded) {
+  if (!sessions || typeof sessions !== 'object') return null
+  const origFork = sessions.fork
+  if (typeof origFork !== 'function' || origFork[FORK_WRAPPED]) return null
+
+  const wrappedFork = async function relayWrappedFork(opts, ...rest) {
+    const parentId = typeof opts?.sessionId === 'string' ? opts.sessionId.trim() : ''
+    const increaseTitle = Boolean(opts?.increaseTitle)
+    const childId = await origFork.call(this, opts, ...rest)
+    if (typeof childId === 'string' && childId && parentId && childId !== parentId) {
+      await postForkMetaWithTimeout(
+        apiFetch,
+        { sessionId: childId, parentId, increaseTitle },
+        FORK_META_TIMEOUT_MS,
+      )
+      try {
+        onMetaRecorded?.()
+      } catch {}
+    }
+    return childId
+  }
+  wrappedFork[FORK_WRAPPED] = true
+
+  try {
+    sessions.fork = wrappedFork
+    if (sessions.fork !== wrappedFork) return null
+  } catch {
+    return null
+  }
+
+  return () => {
+    try {
+      if (sessions.fork === wrappedFork) sessions.fork = origFork
+    } catch {}
+  }
+}
+
+function installForkInterceptor(ctx, apiFetch, onMetaRecorded) {
+  let disposed = false
+  let restore = null
+  let injectHandle = null
+
+  const initialSessions = resolveSessionsService(ctx)
+  if (initialSessions) {
+    restore = wrapSessionsFork(initialSessions, apiFetch, onMetaRecorded)
+  } else if (typeof ctx?.inject === 'function') {
+    try {
+      injectHandle = ctx.inject(['sessions'], (child) => {
+        if (disposed || restore) return
+        const sessions = resolveSessionsService(child)
+        if (sessions) restore = wrapSessionsFork(sessions, apiFetch, onMetaRecorded)
+      })
+    } catch {}
+  }
+
+  return () => {
+    disposed = true
+    disposeInjectHandle(injectHandle)
+    injectHandle = null
+    const fn = restore
+    restore = null
+    fn?.()
+  }
+}
+
 function fallbackTranslator(key) {
   return key
 }
@@ -671,6 +780,9 @@ export function applyForkClient(ctx, options = {}) {
   const heartbeatId = setInterval(triggerVisibleRefresh, HEARTBEAT_INTERVAL_MS)
   globalThis.addEventListener?.('focus', triggerVisibleRefresh)
   const unsubSessions = subscribeSessionChanges(ctx, triggerSessionRefresh)
+  const unsubForkInterceptor = installForkInterceptor(ctx, apiFetch, () => {
+    if (!disposed) void refreshForkTree()
+  })
 
   ctx?.effect?.(() => {
     return () => {
@@ -680,6 +792,7 @@ export function applyForkClient(ctx, options = {}) {
       observer?.disconnect()
       globalThis.removeEventListener?.('focus', triggerVisibleRefresh)
       unsubSessions?.()
+      unsubForkInterceptor?.()
       cleanupSidebarDom()
     }
   }, 'session-relay: fork tree cleanup')

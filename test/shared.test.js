@@ -26,6 +26,8 @@ import {
   MAX_REQUEST_BYTES,
   readBoundedJson,
   jsonResponse,
+  drainOptionalJson,
+  registerStreamingRoute,
   resolveLlmRoute,
   streamLlmText,
   openRelayStore,
@@ -50,6 +52,31 @@ function makeAssistantEvent(seq, text, nested = false) {
     ? { id: `a-${seq}`, message: { content: [{ type: 'text', text }] } }
     : { id: `a-${seq}`, content: [{ type: 'text', text }] }
   return { seq, time: 1000 + seq, type: 'assistant/message', data: payload }
+}
+
+function makeQueryCtx(records, logs, readSessionOverride) {
+  return {
+    get(name) {
+      if (name !== 'sessionQuery') return undefined
+      return {
+        async listSessions() {
+          return [...records]
+        },
+        async readSession(id) {
+          if (readSessionOverride) return readSessionOverride(id)
+          if (!logs[id]) throw new Error('not found')
+          return logs[id]
+        },
+        async readTitleSnapshots(ids) {
+          return ids.map((id) => ({
+            sessionId: id,
+            status: 'fulfilled',
+            value: { session: logs[id].session, title: { title: id, source: { kind: 'user' } } },
+          }))
+        },
+      }
+    },
+  }
 }
 
 function makeMockKvHarness(initialTables = {}) {
@@ -342,27 +369,10 @@ test('listSessionSummaries negatively caches unresolvable orphans until corpus c
     },
   }
   let readCount = 0
-  const ctx = {
-    get(name) {
-      if (name !== 'sessionQuery') return undefined
-      return {
-        async listSessions() {
-          return [...records]
-        },
-        async readSession(id) {
-          readCount += 1
-          return logs[id]
-        },
-        async readTitleSnapshots(ids) {
-          return ids.map((id) => ({
-            sessionId: id,
-            status: 'fulfilled',
-            value: { session: logs[id].session, title: { title: id, source: { kind: 'user' } } },
-          }))
-        },
-      }
-    },
-  }
+  const ctx = makeQueryCtx(records, logs, (id) => {
+    readCount += 1
+    return logs[id]
+  })
 
   const first = await listSessionSummaries(ctx)
   assert.equal(first.find((s) => s.id === 'orphan')?.parentSession, undefined)
@@ -387,6 +397,36 @@ test('listSessionSummaries negatively caches unresolvable orphans until corpus c
   const third = await listSessionSummaries(ctx)
   assert.equal(third.find((s) => s.id === 'orphan')?.parentSession, 'real-parent')
   assert.ok(readCount > 4)
+})
+
+test('listSessionSummaries does not negatively cache when any candidate readSessionLog fails', async () => {
+  const shared = [makeUserEvent(0, 'root q'), makeAssistantEvent(1, 'root a', true)]
+  const records = [
+    { header: { id: 'root', createdAt: 100, isSeeded: false } },
+    { header: { id: 'orphan', createdAt: 200, isSeeded: true } },
+  ]
+  const logs = {
+    root: { session: records[0].header, inheritedEventCount: 0, events: shared },
+    orphan: {
+      session: records[1].header,
+      inheritedEventCount: 2,
+      events: [...shared, makeUserEvent(2, 'fork own')],
+    },
+  }
+  let failRootRead = true
+  const ctx = makeQueryCtx(records, logs, (id) => {
+    if (id === 'root' && failRootRead) throw new Error('transient IO error')
+    return logs[id]
+  })
+
+  // 1st call: root read fails -> parent unresolved, must NOT populate negative cache.
+  const first = await listSessionSummaries(ctx)
+  assert.equal(first.find((s) => s.id === 'orphan')?.parentSession, undefined)
+
+  // 2nd call on the EXACT SAME session list after root read recovers -> retries and resolves!
+  failRootRead = false
+  const second = await listSessionSummaries(ctx)
+  assert.equal(second.find((s) => s.id === 'orphan')?.parentSession, 'root')
 })
 
 test('readSessionLog, readAuthoritativeTitle, listSessionSummaries, and getLineage integrate', async () => {
@@ -415,27 +455,12 @@ test('readSessionLog, readAuthoritativeTitle, listSessionSummaries, and getLinea
     { header: logs.s3.session },
     { header: { id: 'sub1', createdAt: 250, origin: 'subagent', parentSession: 's1' } },
   ]
+  const baseQueryCtx = makeQueryCtx(records, logs)
   const ctx = {
     get(name) {
       if (name === 'sessionQuery') {
         return {
-          async listSessions() {
-            return records
-          },
-          async readSession(id) {
-            if (!logs[id]) throw new Error('not found')
-            return logs[id]
-          },
-          async readTitleSnapshots(ids) {
-            return ids.map((id) => ({
-              sessionId: id,
-              status: 'fulfilled',
-              value: {
-                session: logs[id].session,
-                title: { title: `Title ${id}`, source: { kind: 'user' } },
-              },
-            }))
-          },
+          ...baseQueryCtx.get('sessionQuery'),
           async readTitle(id) {
             if (!logs[id]) return undefined
             return { title: `Title ${id}`, source: { kind: 'user' } }
@@ -573,6 +598,93 @@ test('jsonResponse sets UTF-8 JSON content-type and no-store cache header', asyn
   assert.equal(resp.headers.get('content-type'), 'application/json; charset=utf-8')
   assert.equal(resp.headers.get('cache-control'), 'no-store')
   assert.deepEqual(await resp.json(), { ok: true, msg: '你好' })
+})
+
+test('drainOptionalJson accepts empty or valid JSON objects and rejects invalid or oversized bodies', async () => {
+  const emptyReq = new Request('http://localhost/x', { method: 'POST' })
+  assert.equal(await drainOptionalJson(emptyReq), null)
+
+  const okReq = new Request('http://localhost/x', { method: 'POST', body: '{}' })
+  assert.equal(await drainOptionalJson(okReq), null)
+
+  const badJsonReq = new Request('http://localhost/x', { method: 'POST', body: '{broken' })
+  const badResp = await drainOptionalJson(badJsonReq)
+  assert.equal(badResp?.status, 400)
+  assert.deepEqual(await badResp?.json(), {
+    ok: false,
+    code: 'invalid_request',
+    error: '请求体非法',
+  })
+
+  const oversizedReq = new Request('http://localhost/x', {
+    method: 'POST',
+    body: JSON.stringify({ data: 'a'.repeat(200) }),
+  })
+  const overResp = await drainOptionalJson(oversizedReq, 64)
+  assert.equal(overResp?.status, 400)
+})
+
+test('registerStreamingRoute mounts POST streaming route, wraps errors to 500, and disposes via effect', async () => {
+  const registered = []
+  const cleanups = []
+  let disposed = 0
+  const host = {
+    connection: {
+      fetch: {
+        register(route) {
+          registered.push(route)
+          return async () => {
+            disposed += 1
+          }
+        },
+      },
+    },
+    effect(fn, label) {
+      cleanups.push({ stop: fn(), label })
+    },
+  }
+
+  registerStreamingRoute(
+    host,
+    '/api/session-relay/test',
+    async (req) => {
+      if (req.url.endsWith('/boom')) throw new Error('boom failed')
+      return jsonResponse({ ok: true })
+    },
+    'custom-label',
+  )
+
+  assert.equal(registered.length, 1)
+  assert.equal(registered[0].path, '/api/session-relay/test')
+  assert.deepEqual(registered[0].methods, ['POST'])
+  assert.equal(registered[0].requestBody, 'streaming')
+
+  const okRes = await registered[0].fetch(new Request('http://localhost/ok', { method: 'POST' }))
+  assert.equal(okRes.status, 200)
+
+  const errRes = await registered[0].fetch(new Request('http://localhost/boom', { method: 'POST' }))
+  assert.equal(errRes.status, 500)
+  assert.deepEqual(await errRes.json(), {
+    ok: false,
+    code: 'internal_error',
+    error: 'boom failed',
+  })
+
+  assert.equal(cleanups[0].label, 'custom-label')
+  cleanups[0].stop()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(disposed, 1)
+
+  // Also works through ctx.inject(['connection'], ...) with default label.
+  const injectedCtx = {
+    inject(deps, cb) {
+      assert.deepEqual(deps, ['connection'])
+      cb(host)
+    },
+  }
+  registerStreamingRoute(injectedCtx, '/api/session-relay/injected', () => jsonResponse({ ok: 1 }))
+  assert.equal(registered.length, 2)
+  assert.equal(cleanups[1].label, 'session-relay: POST /api/session-relay/injected')
 })
 
 test('resolveLlmRoute follows config -> header -> projection -> default precedence', () => {

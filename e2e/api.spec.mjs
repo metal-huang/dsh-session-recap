@@ -66,6 +66,19 @@ export default async function ({ instance, h, expect }) {
   const badBody = await h.post('/api/session-relay/recap', {}, { headers })
   expect(badBody.status === 400, `缺 sessionId 应返回 400，实际 ${badBody.status}`)
 
+  const unauthMeta = await h.post('/api/session-relay/fork-meta', {
+    sessionId: 'a',
+    parentId: 'b',
+  })
+  expect(unauthMeta.status === 401, `未鉴权 fork-meta 应返回 401，实际 ${unauthMeta.status}`)
+
+  const badMeta = await h.post(
+    '/api/session-relay/fork-meta',
+    { sessionId: 'same', parentId: 'same' },
+    { headers },
+  )
+  expect(badMeta.status === 400, `自指向 fork-meta 应返回 400，实际 ${badMeta.status}`)
+
   const oversized = await postRawHttp(
     instance.url,
     '/api/session-relay/recap',
