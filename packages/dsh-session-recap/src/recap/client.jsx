@@ -145,8 +145,11 @@ function setActiveSessionContext(sessionId, activityKey) {
   const nextId = sessionId || ''
   const nextKey = activityKey || ''
   if (storeState.activeSessionId === nextId && storeState.activeActivityKey === nextKey) return
+  const sessionChanged = Boolean(
+    nextId && storeState.activeSessionId && storeState.activeSessionId !== nextId,
+  )
   const patch = { activeSessionId: nextId, activeActivityKey: nextKey }
-  if (storeState.peekSessionId && storeState.peekSessionId === nextId) {
+  if (storeState.peekSessionId && (storeState.peekSessionId === nextId || sessionChanged)) {
     patch.peekSessionId = ''
     patch.peekDisplayTitle = ''
   }
@@ -778,6 +781,8 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   const [isRegenerating, setIsRegenerating] = useState(false)
   const [error, setError] = useState('')
   const controllerRef = useRef(null)
+  const probeControllerRef = useRef(null)
+  const generatingRef = useRef(false)
   const reqSeqRef = useRef(0)
   const mountedKeyRef = useRef('')
 
@@ -792,6 +797,16 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       recordRecapResponse(sessionId, res, true)
     },
     [sessionId],
+  )
+
+  const applyExternal = useCallback(
+    (res, clearDot = false) => {
+      if (generatingRef.current) return
+      probeControllerRef.current?.abort()
+      reqSeqRef.current += 1
+      applySuccess(res, clearDot)
+    },
+    [applySuccess],
   )
 
   const applyProbe = useCallback(
@@ -822,9 +837,11 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   const regenerate = useCallback(
     async (hasExisting) => {
       controllerRef.current?.abort()
+      probeControllerRef.current?.abort()
       const controller = new AbortController()
       controllerRef.current = controller
       const seq = ++reqSeqRef.current
+      generatingRef.current = true
       setLoading(true)
       setIsRegenerating(hasExisting)
       setGenerating(sessionId, true)
@@ -838,6 +855,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       )
       setGenerating(sessionId, false)
       if (controller.signal.aborted || seq !== reqSeqRef.current) return
+      generatingRef.current = false
       if (res?.ok) applySuccess(res, true)
       else applyFailure(res)
       setLoading(false)
@@ -849,6 +867,8 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   useEffect(() => {
     mountedKeyRef.current = `${sessionId}:${activityKey ?? ''}`
     controllerRef.current?.abort()
+    probeControllerRef.current?.abort()
+    generatingRef.current = false
     const controller = new AbortController()
     controllerRef.current = controller
     const seq = ++reqSeqRef.current
@@ -877,6 +897,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
     })()
 
     return () => {
+      generatingRef.current = false
       setGenerating(sessionId, false)
       controller.abort()
     }
@@ -885,18 +906,27 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   useEffect(() => {
     if (!sessionId) return undefined
     let disposed = false
-    let probeController = null
 
     const silentProbe = async () => {
-      probeController?.abort()
-      probeController = new AbortController()
+      if (generatingRef.current) return
+      probeControllerRef.current?.abort()
+      const probeController = new AbortController()
+      probeControllerRef.current = probeController
+      const probeSeq = reqSeqRef.current
       const saved = await postJson(
         apiFetch,
         '/api/session-recap/recap/get',
         { sessionId },
         probeController.signal,
       )
-      if (disposed || probeController.signal.aborted) return
+      if (
+        disposed ||
+        probeController.signal.aborted ||
+        generatingRef.current ||
+        probeSeq !== reqSeqRef.current
+      ) {
+        return
+      }
       applyProbe(saved)
     }
 
@@ -910,7 +940,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
 
     return () => {
       disposed = true
-      probeController?.abort()
+      probeControllerRef.current?.abort()
       globalThis.removeEventListener?.('focus', onFocus)
     }
   }, [sessionId, activityKey, apiFetch, applyProbe])
@@ -923,7 +953,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
     isRegenerating,
     error,
     regenerate,
-    applyExternal: applySuccess,
+    applyExternal,
   }
 }
 
@@ -1178,9 +1208,11 @@ function SessionPanelRecapBody({
   autoRecapIdleMinutes,
 }) {
   const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
+  const panelRef = useRef(null)
   const data = useRecapCardData(sessionId, { activityKey, apiFetch, getLang, t })
   const { applyExternal } = data
   const lastGenReqRef = useRef(0)
+  const expanded = Boolean(sessionId && snap.panelExpanded[sessionId])
 
   const handleAutoGenerated = useCallback(
     (generated) => {
@@ -1206,8 +1238,22 @@ function SessionPanelRecapBody({
     }
   }, [genReq, data])
 
+  useEffect(() => {
+    if (!expanded || !sessionId) return undefined
+    const onKeyDown = (event) => {
+      if (!shouldHandleEscape(event, panelRef.current)) return
+      event.preventDefault()
+      event.stopPropagation()
+      setPanelExpanded(sessionId, false)
+      if (storeState.peekSessionId === sessionId) {
+        updateStore({ peekSessionId: '', peekDisplayTitle: '' })
+      }
+    }
+    globalThis.addEventListener?.('keydown', onKeyDown, true)
+    return () => globalThis.removeEventListener?.('keydown', onKeyDown, true)
+  }, [expanded, sessionId])
+
   if (!sessionId) return null
-  const expanded = Boolean(snap.panelExpanded[sessionId])
   const summary = snap.summaries[sessionId]
   const handleGenerate = () => {
     setPanelExpanded(sessionId, true)
@@ -1215,7 +1261,12 @@ function SessionPanelRecapBody({
   }
 
   return (
-    <div className="dsh-recap-panel" data-dsh-recap-panel="" data-dsh-recap-session={sessionId}>
+    <div
+      ref={panelRef}
+      className="dsh-recap-panel"
+      data-dsh-recap-panel=""
+      data-dsh-recap-session={sessionId}
+    >
       {expanded && data.markdown ? (
         <PanelExpandedContent
           data={data}
@@ -1287,7 +1338,7 @@ function StandaloneRecapDock({
   useStandaloneGutterReserve(!snap.panelHosted && geo.fitsDocked && !sectionFolded)
 
   useEffect(() => {
-    if (!isExpanded && !isPeeking) return undefined
+    if (!isPeeking || isExpanded) return undefined
     const onKeyDown = (event) => {
       if (!shouldHandleEscape(event, dockRef.current)) return
       event.preventDefault()
