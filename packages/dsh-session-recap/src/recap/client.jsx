@@ -747,15 +747,14 @@ function shouldHandleEscape(event, cardEl) {
 
 function computeAnchorPosition() {
   if (typeof document === 'undefined' || typeof window === 'undefined') {
-    return { top: 52, right: 20 }
+    return { top: 52, right: 12 }
   }
   const pill = document.querySelector('[data-dsh-recap-pill]')
-  if (!pill) return { top: 52, right: 20 }
+  if (!pill) return { top: 52, right: 12 }
   const rect = pill.getBoundingClientRect()
-  if (rect.width === 0 && rect.height === 0) return { top: 52, right: 20 }
+  if (rect.width === 0 && rect.height === 0) return { top: 52, right: 12 }
   const top = Math.max(12, Math.round(rect.bottom + 8))
-  const right = Math.max(16, Math.round(window.innerWidth - rect.right))
-  return { top, right }
+  return { top, right: 12 }
 }
 
 function useTopRightAnchor() {
