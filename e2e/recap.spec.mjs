@@ -80,9 +80,17 @@ export default async function recapE2e({ page, h, expect }) {
   await h.shot('recap-card')
   await h.typeDraft(page, '')
 
-  // 生成完成后常驻状态栏文案应更新为「已回顾 / Recapped」，且「重新生成」置灰
+  // 生成完成后常驻状态栏应展示高密度摘要句与新鲜度徽章，且卡片头含轮次/模型元信息与复制按钮
   const pillText = (await pill.innerText()).trim()
-  expect(/已回顾|Recapped/.test(pillText), `生成后右上角状态栏应更新为已回顾，实际: ${pillText}`)
+  expect(
+    pillText.includes('排查登录页') || /已回顾|Recapped/.test(pillText),
+    `生成后右上角状态栏应展示首句摘要，实际: ${pillText}`,
+  )
+  expect(
+    (await card.locator('[data-dsh-recap-telemetry]').count()) === 1,
+    '卡片顶栏应展示轮次与模型元信息',
+  )
+  expect((await card.locator('[data-dsh-recap-copy]').count()) === 1, '卡片顶栏应提供一键复制按钮')
   const regenDisabled = await card.locator('[data-dsh-recap-regen]').isDisabled()
   expect(regenDisabled === true, '刚生成完无新动态时「重新生成」按钮应置灰')
 

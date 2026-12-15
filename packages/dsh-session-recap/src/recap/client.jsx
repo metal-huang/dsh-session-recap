@@ -86,10 +86,32 @@ function saveSessionSummary(sessionId, info) {
     newEventCount:
       typeof info.newEventCount === 'number' ? info.newEventCount : (prev.newEventCount ?? 0),
     isFork: typeof info.isFork === 'boolean' ? info.isFork : Boolean(prev.isFork),
+    totalTurns: typeof info.totalTurns === 'number' ? info.totalTurns : (prev.totalTurns ?? 0),
+    ownTurns: typeof info.ownTurns === 'number' ? info.ownTurns : (prev.ownTurns ?? 0),
+    inheritedTurns:
+      typeof info.inheritedTurns === 'number' ? info.inheritedTurns : (prev.inheritedTurns ?? 0),
+    headline: typeof info.headline === 'string' ? info.headline : (prev.headline ?? ''),
     generatedAt: info.generatedAt ?? prev.generatedAt ?? null,
     title: info.title ?? prev.title ?? '',
   }
   updateStore({ summaries: { ...storeState.summaries, [sessionId]: nextInfo } })
+}
+
+function recordRecapResponse(sessionId, res, exists) {
+  const nextNew = typeof res.newEventCount === 'number' ? res.newEventCount : 0
+  saveSessionSummary(sessionId, {
+    exists,
+    stale: exists ? nextNew > 0 : true,
+    newEventCount: nextNew,
+    isFork: Boolean(res.isFork || res.meta?.isFork),
+    totalTurns: typeof res.totalTurns === 'number' ? res.totalTurns : res.meta?.totalTurns,
+    ownTurns: typeof res.ownTurns === 'number' ? res.ownTurns : res.meta?.ownTurns,
+    inheritedTurns:
+      typeof res.inheritedTurns === 'number' ? res.inheritedTurns : res.meta?.inheritedTurns,
+    headline: exists && res.markdown ? extractHeadline(res.markdown) : '',
+    generatedAt: res.meta?.generatedAt ?? null,
+    title: res.meta?.title ?? '',
+  })
 }
 
 function syncActiveSession(sessionId) {
@@ -181,6 +203,39 @@ function extractErrorMessage(res, fallback) {
   if (typeof res.error === 'string' && res.error) return res.error
   if (typeof res.error?.message === 'string' && res.error.message) return res.error.message
   return fallback
+}
+
+function extractHeadline(markdown) {
+  const lines = String(markdown ?? '').split('\n')
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (!trimmed || /^#{1,6}\s/.test(trimmed) || /^```/.test(trimmed)) continue
+    const clean = trimmed
+      .replace(/^\s*(?:[-*•·]|\d+[.、])\s+/, '')
+      .replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1')
+      .replace(/[*`]/g, '')
+      .trim()
+    if (clean) return clean
+  }
+  return ''
+}
+
+function shortModelName(model) {
+  if (typeof model !== 'string' || !model) return ''
+  const slash = model.lastIndexOf('/')
+  return slash >= 0 ? model.slice(slash + 1) : model
+}
+
+function formatTurnsLabel(meta, t) {
+  if (!meta) return ''
+  const total = typeof meta.totalTurns === 'number' ? meta.totalTurns : 0
+  if (total <= 0) return ''
+  if (meta.isFork) {
+    const own = typeof meta.ownTurns === 'number' ? meta.ownTurns : 0
+    const inherited = typeof meta.inheritedTurns === 'number' ? meta.inheritedTurns : 0
+    return t('recap.turnsFork', { own, inherited })
+  }
+  return t('recap.turnsTotal', { count: total })
 }
 
 function parseTimestamp(value) {
@@ -419,14 +474,7 @@ function useSessionRecapSummary(sessionId, { apiFetch, activityKey }) {
         controller.signal,
       )
       if (disposed || controller.signal.aborted || !res?.ok) return
-      saveSessionSummary(sessionId, {
-        exists: Boolean(res.exists),
-        stale: Boolean(res.stale),
-        newEventCount: typeof res.newEventCount === 'number' ? res.newEventCount : 0,
-        isFork: Boolean(res.isFork || res.meta?.isFork),
-        generatedAt: res.meta?.generatedAt ?? null,
-        title: res.meta?.title ?? '',
-      })
+      recordRecapResponse(sessionId, res, Boolean(res.exists))
     }
 
     void probe()
@@ -469,14 +517,7 @@ function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes }
         signal,
       )
       if (!disposed && !signal.aborted && generated?.ok) {
-        saveSessionSummary(sessionId, {
-          exists: true,
-          stale: false,
-          newEventCount: 0,
-          isFork: Boolean(generated.meta?.isFork),
-          generatedAt: generated.meta?.generatedAt ?? null,
-          title: generated.meta?.title ?? '',
-        })
+        recordRecapResponse(sessionId, generated, true)
         markReadyDot(sessionId)
       }
     }
@@ -503,22 +544,22 @@ function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes }
   }, [enabled, sessionId, apiFetch, getLang, idleMinutes])
 }
 
-// ── Branch family links section (Decision #9) ───────────────────────────────
+// ── Pinned compact branch lineage strip ─────────────────────────────────────
 
-function BranchFamilySection({ meta, ctx, t }) {
+function BranchFamilyStrip({ meta, ctx, t }) {
   const siblings = Array.isArray(meta?.siblings) ? meta.siblings : []
   const parent = meta?.parent && meta.parent.id ? meta.parent : null
   if (!meta?.isFork || (!parent && siblings.length === 0)) return null
 
   return (
-    <section className="dsh-recap-family" data-dsh-recap-family="">
-      <div className="dsh-recap-family-title">{t('recap.branchFamily')}</div>
+    <div className="dsh-recap-family" data-dsh-recap-family="">
       {parent && (
-        <div className="dsh-recap-family-row">
-          <span className="dsh-recap-family-label">{t('recap.parentSession')}</span>
+        <div className="dsh-recap-family-group">
+          <span className="dsh-recap-family-label">⑂ {t('recap.lineageParent')}</span>
           <button
             type="button"
             data-dsh-recap-jump={parent.id}
+            title={parent.title || t('recap.untitled')}
             onClick={() => jumpToSession(ctx, parent.id)}
           >
             <span>{parent.title || t('recap.untitled')}</span>
@@ -527,13 +568,14 @@ function BranchFamilySection({ meta, ctx, t }) {
         </div>
       )}
       {siblings.length > 0 && (
-        <div className="dsh-recap-family-row">
-          <span className="dsh-recap-family-label">{t('recap.siblingBranches')}</span>
+        <div className="dsh-recap-family-group">
+          <span className="dsh-recap-family-label">{t('recap.lineageSiblings')}</span>
           {siblings.map((sib) => (
             <button
               key={sib.id}
               type="button"
               data-dsh-recap-jump={sib.id}
+              title={sib.title || t('recap.untitled')}
               onClick={() => jumpToSession(ctx, sib.id)}
             >
               <span>{sib.title || t('recap.untitled')}</span>
@@ -542,7 +584,7 @@ function BranchFamilySection({ meta, ctx, t }) {
           ))}
         </div>
       )}
-    </section>
+    </div>
   )
 }
 
@@ -673,14 +715,7 @@ function useRecapCardData(sessionId, { autoGenerate, apiFetch, getLang, t }) {
       setNewEventCount(nextNew)
       setError('')
       clearReadyDot(sessionId)
-      saveSessionSummary(sessionId, {
-        exists: true,
-        stale: nextNew > 0,
-        newEventCount: nextNew,
-        isFork: Boolean(res.isFork || res.meta?.isFork),
-        generatedAt: res.meta?.generatedAt ?? null,
-        title: res.meta?.title ?? '',
-      })
+      recordRecapResponse(sessionId, res, true)
     },
     [sessionId],
   )
@@ -752,6 +787,9 @@ function useRecapCardData(sessionId, { autoGenerate, apiFetch, getLang, t }) {
           stale: true,
           newEventCount: typeof saved.newEventCount === 'number' ? saved.newEventCount : 0,
           isFork: Boolean(saved.isFork),
+          totalTurns: saved.totalTurns,
+          ownTurns: saved.ownTurns,
+          inheritedTurns: saved.inheritedTurns,
         })
       }
       if (!autoGenerate) {
@@ -784,8 +822,8 @@ function useRecapCardData(sessionId, { autoGenerate, apiFetch, getLang, t }) {
   return { markdown, meta, newEventCount, loading, isRegenerating, error, regenerate }
 }
 
-function RecapBody({ data, ctx, t, onGenerate }) {
-  const { loading, markdown, isRegenerating, meta, error } = data
+function RecapBody({ data, t, onGenerate }) {
+  const { loading, markdown, isRegenerating, error } = data
   return (
     <div className="dsh-recap-body">
       {loading && !markdown && <div className="dsh-recap-status">{t('recap.loading')}</div>}
@@ -799,11 +837,10 @@ function RecapBody({ data, ctx, t, onGenerate }) {
           {renderMarkdown(markdown)}
         </div>
       )}
-      {markdown && <BranchFamilySection meta={meta} ctx={ctx} t={t} />}
       {!loading && !markdown && error && (
         <div className="dsh-recap-status" role="alert" data-dsh-recap-error="">
           <div style={{ fontWeight: 600, marginBottom: '6px' }}>{t('recap.failed')}</div>
-          <div style={{ marginBottom: '12px' }}>{error}</div>
+          <div style={{ marginBottom: '10px' }}>{error}</div>
           <button type="button" className="dsh-recap-btn" onClick={onGenerate}>
             {t('recap.retry')}
           </button>
@@ -825,10 +862,29 @@ function RecapBody({ data, ctx, t, onGenerate }) {
   )
 }
 
+function useCopyFeedback(text) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef(null)
+
+  useEffect(() => () => clearTimeout(timerRef.current), [])
+
+  const copy = useCallback(() => {
+    if (!text) return
+    void globalThis.navigator?.clipboard?.writeText?.(text).then(() => {
+      setCopied(true)
+      clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => setCopied(false), 1500)
+    })
+  }, [text])
+
+  return { copied, copy }
+}
+
 function RecapFloatingCard({ sessionId, displayTitle, autoGenerate, ctx, apiFetch, t, getLang }) {
   const cardRef = useRef(null)
   const pos = useTopRightAnchor()
   const data = useRecapCardData(sessionId, { autoGenerate, apiFetch, getLang, t })
+  const { copied, copy } = useCopyFeedback(data.markdown)
 
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -851,6 +907,8 @@ function RecapFloatingCard({ sessionId, displayTitle, autoGenerate, ctx, apiFetc
   const headingSubtitle = data.meta?.title || displayTitle || ''
   const hasMarkdown = Boolean(data.markdown)
   const regenDisabled = data.loading || (hasMarkdown && data.newEventCount === 0)
+  const turnsLabel = formatTurnsLabel(data.meta, t)
+  const modelLabel = shortModelName(data.meta?.model)
 
   return (
     <aside
@@ -866,26 +924,51 @@ function RecapFloatingCard({ sessionId, displayTitle, autoGenerate, ctx, apiFetc
     >
       <div className="dsh-recap-head">
         <div className="dsh-recap-head-left">
-          <RecapIcon size={15} />
+          <RecapIcon size={14} />
           <h2 className="dsh-recap-head-title">{t('recap.title')}</h2>
           {headingSubtitle && (
             <span className="dsh-recap-head-sub" title={headingSubtitle}>
               {headingSubtitle}
             </span>
           )}
+          {(turnsLabel || modelLabel) && (
+            <span className="dsh-recap-telemetry" data-dsh-recap-telemetry="">
+              {turnsLabel && <span className="dsh-recap-chip">{turnsLabel}</span>}
+              {modelLabel && (
+                <span className="dsh-recap-chip dsh-recap-chip-mono" title={data.meta?.model}>
+                  {modelLabel}
+                </span>
+              )}
+            </span>
+          )}
         </div>
-        <button
-          type="button"
-          className="dsh-recap-close"
-          aria-label={t('recap.close')}
-          title={t('recap.close')}
-          onClick={closeRecap}
-        >
-          ×
-        </button>
+        <div className="dsh-recap-head-right">
+          {hasMarkdown && (
+            <button
+              type="button"
+              className="dsh-recap-icon-btn"
+              data-dsh-recap-copy=""
+              title={t('recap.copy')}
+              onClick={copy}
+            >
+              {copied ? t('recap.copied') : t('recap.copy')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="dsh-recap-close"
+            aria-label={t('recap.close')}
+            title={t('recap.close')}
+            onClick={closeRecap}
+          >
+            ×
+          </button>
+        </div>
       </div>
 
-      <RecapBody data={data} ctx={ctx} t={t} onGenerate={handleGenerate} />
+      <BranchFamilyStrip meta={data.meta} ctx={ctx} t={t} />
+
+      <RecapBody data={data} t={t} onGenerate={handleGenerate} />
 
       {hasMarkdown && data.error && (
         <div className="dsh-recap-error-bar" role="alert" data-dsh-recap-error="">
@@ -928,16 +1011,41 @@ function RecapFloatingCard({ sessionId, displayTitle, autoGenerate, ctx, apiFetc
   )
 }
 
-// ── Header status pill label helper ─────────────────────────────────────────
+// ── Header status pill label & badge helpers ────────────────────────────────
 
-function formatPillLabel({ isGenerating, hasDot, summary, t }) {
-  if (isGenerating) return t('recap.pillLoading')
-  if (hasDot) return t('recap.pillReady')
+function formatPillState({ isGenerating, hasDot, summary, lang, t }) {
+  if (isGenerating) return { label: t('recap.pillLoading'), badge: '', stale: false }
   if (summary?.exists) {
-    if (summary.newEventCount > 0) return t('recap.pillStale', { count: summary.newEventCount })
-    return t('recap.pillRecapped')
+    const label = summary.headline || (hasDot ? t('recap.pillReady') : t('recap.pillRecapped'))
+    if (summary.newEventCount > 0) {
+      return { label, badge: `+${summary.newEventCount}`, stale: true }
+    }
+    const ts = parseTimestamp(summary.generatedAt)
+    const badge = hasDot
+      ? t('recap.pillReady')
+      : ts !== null
+        ? relativeTime(ts, Date.now(), lang)
+        : ''
+    return { label, badge, stale: Boolean(hasDot) }
   }
-  return t('recap.pillIdle')
+  if (summary?.isFork && (summary.totalTurns ?? 0) > 0) {
+    return {
+      label: t('recap.pillForkTurns', {
+        own: summary.ownTurns ?? 0,
+        inherited: summary.inheritedTurns ?? 0,
+      }),
+      badge: '',
+      stale: false,
+    }
+  }
+  if ((summary?.totalTurns ?? 0) > 0) {
+    return {
+      label: t('recap.pillIdleTurns', { count: summary.totalTurns }),
+      badge: '',
+      stale: false,
+    }
+  }
+  return { label: t('recap.pillIdle'), badge: '', stale: false }
 }
 
 function readSessionActivityKey(useSession) {
@@ -1010,7 +1118,7 @@ export function applyRecapClient(ctx, options = {}) {
     const hasDot = Boolean(snap.readyDots[sessionId])
     const isGenerating = Boolean(snap.generating[sessionId])
     const summary = snap.summaries[sessionId]
-    const label = formatPillLabel({ isGenerating, hasDot, summary, t })
+    const pillState = formatPillState({ isGenerating, hasDot, summary, lang: getLang(), t })
     const title = expanded ? t('recap.pillCollapseTitle') : t('recap.pillExpandTitle')
 
     return (
@@ -1019,17 +1127,22 @@ export function applyRecapClient(ctx, options = {}) {
         data-dsh-recap-pill=""
         aria-expanded={expanded ? 'true' : 'false'}
         aria-label={title}
-        title={title}
+        title={summary?.headline ? `${summary.headline} — ${title}` : title}
         onClick={() => toggleRecapFor(sessionId)}
       >
-        <RecapIcon size={14} />
+        <RecapIcon size={13} />
         {hasDot && <span className="dsh-recap-pill-dot" aria-hidden="true" />}
         {summary?.isFork && (
           <span className="dsh-recap-pill-fork" aria-hidden="true">
             ⑂
           </span>
         )}
-        <span className="dsh-recap-pill-label">{label}</span>
+        <span className="dsh-recap-pill-label">{pillState.label}</span>
+        {pillState.badge && (
+          <span className="dsh-recap-pill-badge" data-stale={pillState.stale ? 'true' : undefined}>
+            {pillState.badge}
+          </span>
+        )}
         <ChevronDownIcon />
       </button>
     )

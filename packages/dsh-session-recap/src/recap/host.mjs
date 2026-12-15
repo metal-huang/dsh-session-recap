@@ -8,7 +8,7 @@
  * - POST /api/session-recap/fork-tree   读取分叉树与平铺血缘索引 byId
  */
 
-import { foldEvents, splitInheritedAndOwn } from '../shared/extract.mjs'
+import { foldEvents, isUserMessage, splitInheritedAndOwn } from '../shared/extract.mjs'
 import {
   buildForkTree,
   getLineage,
@@ -151,21 +151,41 @@ function formatChineseForkSection(data, lineage) {
 }
 
 /**
- * 构建中文结构化回顾提示词。
+ * 统计会话与分叉边界两侧的真实用户轮次数。
+ * @param {any[]} events
+ * @param {number} inheritedEventCount
+ * @returns {{ totalTurns: number, ownTurns: number, inheritedTurns: number }}
+ */
+function countUserTurns(events, inheritedEventCount) {
+  let inheritedTurns = 0
+  let ownTurns = 0
+  const cut =
+    typeof inheritedEventCount === 'number' && inheritedEventCount > 0 ? inheritedEventCount : 0
+  for (let i = 0; i < events.length; i += 1) {
+    if (!isUserMessage(events[i])) continue
+    const seq = typeof events[i]?.seq === 'number' ? events[i].seq : i
+    if (seq < cut) inheritedTurns += 1
+    else ownTurns += 1
+  }
+  return { totalTurns: inheritedTurns + ownTurns, ownTurns, inheritedTurns }
+}
+
+/**
+ * 构建中文结构化回顾提示词（高信息密度工程简报风格）。
  * @param {{ text: string, inheritedText: string, ownText: string }} data
  * @param {any} lineage
  * @returns {string}
  */
 function formatChinesePrompt(data, lineage) {
   const lines = [
-    '你是一个「会话回顾」助手。用户隔了一段时间回到这个会话，需要一份简洁准确的接手回顾。',
-    '请直接输出 Markdown 正文（不要客套话，不要编造事实），严格使用以下小节：',
+    '你是一个「会话回顾」助手。用户隔了一段时间回到这个会话，需要一份高信息密度的接手简报。',
+    '请直接输出紧凑 Markdown 正文（禁客套话、禁空泛过渡句、禁编造事实），优先保留具体文件名、符号/API、报错码、配置项与已确认结论，严格使用以下小节：',
     '## 在做什么',
-    '一到三句话概括当前会话目标。',
+    '1 句话精准概括当前目标与所处阶段（不超过 40 字）。',
     '## 最近进展',
-    '3 到 8 条要点，最近的、最重要的在前，只写结论。',
+    '3 到 6 条高密度要点（最新、最关键在前），统一用「**关键词**：具体动作/结论」格式，附带涉及的文件、接口或验证结果。',
     '## 未完成事项',
-    '列出尚未完成的工作、待回答的问题或遗留风险；若无明显遗留请写「无明显遗留」。',
+    '逐条列出具体待办、待拍板问题或阻塞风险；若无明显遗留写「无明显遗留」。',
   ]
   if (lineage.isFork) {
     lines.push(...formatChineseForkSection(data, lineage))
@@ -202,21 +222,21 @@ function formatEnglishForkSection(data, lineage) {
 }
 
 /**
- * 构建英文结构化回顾提示词。
+ * 构建英文结构化回顾提示词（高信息密度工程简报风格）。
  * @param {{ text: string, inheritedText: string, ownText: string }} data
  * @param {any} lineage
  * @returns {string}
  */
 function formatEnglishPrompt(data, lineage) {
   const lines = [
-    'You are a session recap assistant helping a user quickly resume work after time away.',
-    'Output concise Markdown grounded strictly in the provided facts (no preamble, no fabrication), using these exact sections:',
+    'You are a session recap assistant producing a high-density engineering brief for quick resumption.',
+    'Output tight Markdown strictly grounded in the provided facts (no preamble, no filler, no fabrication). Preserve concrete filenames, APIs/symbols, error codes, test results, and settled decisions using these exact sections:',
     "## What it's doing",
-    'Summarize the session goal in 1-3 sentences.',
+    'One crisp sentence stating the current goal and stage (under 20 words).',
     '## Recent progress',
-    '3-8 bullet points with the most recent and important outcomes first.',
+    '3-6 dense bullets (most recent first) formatted as `**Topic**: concrete action/outcome` with key files, routes, or verification outcomes.',
     '## Open items',
-    'List unfinished work, unanswered questions, or pending decisions; write "None" if nothing remains open.',
+    'Concrete remaining todos, open decisions, or blockers; write "None" if nothing remains open.',
   ]
   if (lineage.isFork) {
     lines.push(...formatEnglishForkSection(data, lineage))
@@ -236,6 +256,8 @@ function formatEnglishPrompt(data, lineage) {
 function buildRecapMeta(snap, lineage, route) {
   const events = snap.events
   const latestSeq = events.at(-1)?.seq ?? -1
+  const inheritedEventCount = snap.inheritedEventCount ?? 0
+  const turns = countUserTurns(events, inheritedEventCount)
   const parent = lineage.parent
     ? { id: lineage.parent.id, title: lineage.parent.title ?? '' }
     : null
@@ -246,9 +268,13 @@ function buildRecapMeta(snap, lineage, route) {
   return {
     generatedAt: Date.now(),
     eventCount: events.length,
+    ownEventCount: Math.max(0, events.length - inheritedEventCount),
+    totalTurns: turns.totalTurns,
+    ownTurns: turns.ownTurns,
+    inheritedTurns: turns.inheritedTurns,
     coveredSeq: latestSeq,
     isFork: Boolean(lineage.isFork),
-    inheritedEventCount: snap.inheritedEventCount ?? 0,
+    inheritedEventCount,
     parent,
     siblings,
     model: `${route.provider}/${route.model}`,
@@ -405,8 +431,10 @@ function createRecapGetHandler(ctx, store) {
     await store.ready
     const saved = store.get('recaps', parsed.sessionId)
     const snap = await readSessionLog(ctx, parsed.sessionId)
-    const freshness = computeFreshness(saved, snap?.events?.length ?? 0)
+    const events = Array.isArray(snap?.events) ? snap.events : []
+    const freshness = computeFreshness(saved, events.length)
     const isFork = Boolean(snap && isOrdinaryFork(snap.header, snap.inheritedEventCount))
+    const turns = countUserTurns(events, snap?.inheritedEventCount ?? 0)
 
     if (saved) {
       return jsonResponse(
@@ -414,6 +442,7 @@ function createRecapGetHandler(ctx, store) {
           ok: true,
           exists: true,
           isFork,
+          ...turns,
           markdown: saved.markdown,
           meta: saved.meta,
           ...freshness,
@@ -421,7 +450,7 @@ function createRecapGetHandler(ctx, store) {
         200,
       )
     }
-    return jsonResponse({ ok: true, exists: false, isFork, ...freshness }, 200)
+    return jsonResponse({ ok: true, exists: false, isFork, ...turns, ...freshness }, 200)
   }
 }
 
