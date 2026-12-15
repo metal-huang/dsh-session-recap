@@ -1,9 +1,11 @@
 /**
  * Client-side session recap:
- * - Native DSH 0.3.0+ right-margin Session Panel section (`conversation.session.panel.section`, order 300)
- *   + trailing status count (`conversation.session.panel.section.actions`) sitting right below Environment / PRs / Subagents
- * - Graceful DSH 0.2.2 fallback: top-right resident header status pill (`conversation.session.header.utilities`)
- *   + non-modal top-right anchored floating inspector card (`shell.overlay`)
+ * - Native DSH 0.3+ right-margin Session Panel section (`conversation.session.panel.section`, order 300)
+ *   + trailing status badge (`conversation.session.panel.section.actions`) sitting directly below
+ *   Environment / Change Requests / Subagents (or independently when none of those plugins are active)
+ * - Standalone right-margin folded dock (`shell.overlay`) anchored at the exact same right-margin
+ *   card position & styling when `ui-session-panel` is absent or disabled (e.g., DSH 0.2.2) — never
+ *   placing a status pill in the top-right header bar
  * - Composer quick toggle (`conversation.input.right`, order 25) & sidebar "..." menu item
  */
 
@@ -15,23 +17,23 @@ const { useState, useEffect, useCallback, useRef, useSyncExternalStore } = React
 const DEFAULT_IDLE_MINUTES = 3
 const MIN_IDLE_MS = 1000
 const POPUP_SELECTOR = '[role="menu"], [role="listbox"], [role="alertdialog"], [role="dialog"]'
-const DEFAULT_CARD_Z = 900
+const DEFAULT_DOCK_Z = 40
 const DOC_POS_FOLLOWING = 4
+const DOCK_MIN_VIEWPORT_WIDTH = 1060
 const SAFE_HREF_RE = /^(?:https?:\/\/|mailto:)/i
 const INLINE_RE = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\s]+)\))/g
 
-// ── Shared non-modal card & live session status store ───────────────────────
+// ── Shared live session recap & right-margin dock store ─────────────────────
 
 const listeners = new Set()
 
 let storeState = {
-  open: false,
-  sessionId: '',
-  displayTitle: '',
-  autoGenerate: true,
-  followActive: true,
   activeSessionId: '',
+  activeActivityKey: '',
+  peekSessionId: '',
+  peekDisplayTitle: '',
   panelHosted: false,
+  standaloneFolded: null, // null = follow viewport room; boolean = user-chosen section fold
   panelExpanded: {},
   panelGenerateReq: {},
   readyDots: {},
@@ -67,8 +69,7 @@ function clearReadyDot(sessionId) {
 
 function isRecapActivelyViewing(sessionId) {
   if (!sessionId) return false
-  if (storeState.open && storeState.sessionId === sessionId) return true
-  return Boolean(storeState.panelHosted && storeState.panelExpanded[sessionId])
+  return Boolean(storeState.panelExpanded[sessionId])
 }
 
 function markReadyDot(sessionId) {
@@ -135,6 +136,28 @@ function setPanelExpanded(sessionId, expanded) {
   updateStore({ panelExpanded: { ...storeState.panelExpanded, [sessionId]: expanded } })
 }
 
+function setStandaloneFolded(folded) {
+  if (storeState.standaloneFolded === folded) return
+  updateStore({ standaloneFolded: folded })
+}
+
+function setActiveSessionContext(sessionId, activityKey) {
+  const nextId = sessionId || ''
+  const nextKey = activityKey || ''
+  if (storeState.activeSessionId === nextId && storeState.activeActivityKey === nextKey) return
+  const patch = { activeSessionId: nextId, activeActivityKey: nextKey }
+  if (storeState.peekSessionId && storeState.peekSessionId === nextId) {
+    patch.peekSessionId = ''
+    patch.peekDisplayTitle = ''
+  }
+  updateStore(patch)
+}
+
+function clearActiveSessionContext(sessionId) {
+  if (!sessionId || storeState.activeSessionId !== sessionId) return
+  updateStore({ activeSessionId: '', activeActivityKey: '' })
+}
+
 function ensureNativeSessionPanelVisible(sessionId) {
   if (typeof document === 'undefined' || !sessionId) return
   try {
@@ -153,13 +176,14 @@ function ensureNativeSessionPanelVisible(sessionId) {
   } catch {}
 }
 
-function expandSessionPanelRecap(sessionId, requestGenerate = false) {
+function expandRecapInPlace(sessionId, requestGenerate = false) {
   if (!sessionId) return
-  ensureNativeSessionPanelVisible(sessionId)
+  if (storeState.panelHosted) ensureNativeSessionPanelVisible(sessionId)
   const nextDots = { ...storeState.readyDots }
   delete nextDots[sessionId]
   const patch = {
     panelExpanded: { ...storeState.panelExpanded, [sessionId]: true },
+    standaloneFolded: false,
     readyDots: nextDots,
   }
   if (requestGenerate) {
@@ -171,67 +195,64 @@ function expandSessionPanelRecap(sessionId, requestGenerate = false) {
   updateStore(patch)
 }
 
-function toggleSessionPanelRecap(sessionId) {
+function toggleActiveRecap(sessionId) {
   if (!sessionId) return
   const isExpanded = Boolean(storeState.panelExpanded[sessionId])
-  if (isExpanded && storeState.summaries[sessionId]?.exists) {
+  const isSectionFolded = !storeState.panelHosted && storeState.standaloneFolded === true
+  if (isExpanded && !isSectionFolded && storeState.summaries[sessionId]?.exists) {
     setPanelExpanded(sessionId, false)
     return
   }
-  expandSessionPanelRecap(sessionId, !storeState.summaries[sessionId]?.exists)
+  expandRecapInPlace(sessionId, !storeState.summaries[sessionId]?.exists)
 }
 
-function syncActiveSession(sessionId) {
-  if (!sessionId || storeState.activeSessionId === sessionId) return
-  const patch = { activeSessionId: sessionId }
-  if (storeState.open && storeState.followActive && storeState.sessionId !== sessionId) {
-    patch.sessionId = sessionId
-    patch.displayTitle = ''
-    patch.autoGenerate = false
+/**
+ * Open or expand the recap for a given session right in the right-margin card.
+ * @param {string} sessionId
+ * @param {string} [displayTitle]
+ * @param {{ autoGenerate?: boolean }} [opts]
+ */
+export function openRecapFor(sessionId, displayTitle = '', opts = {}) {
+  if (!sessionId) return
+  const shouldGenerate = opts.autoGenerate !== false && !storeState.summaries[sessionId]?.exists
+  if (storeState.activeSessionId === sessionId) {
+    if (storeState.peekSessionId) updateStore({ peekSessionId: '', peekDisplayTitle: '' })
+    expandRecapInPlace(sessionId, shouldGenerate)
+    return
+  }
+  const nextDots = { ...storeState.readyDots }
+  delete nextDots[sessionId]
+  const patch = {
+    peekSessionId: sessionId,
+    peekDisplayTitle: displayTitle || '',
+    standaloneFolded: false,
+    panelExpanded: { ...storeState.panelExpanded, [sessionId]: true },
+    readyDots: nextDots,
+  }
+  if (shouldGenerate) {
+    patch.panelGenerateReq = {
+      ...storeState.panelGenerateReq,
+      [sessionId]: (storeState.panelGenerateReq[sessionId] ?? 0) + 1,
+    }
   }
   updateStore(patch)
 }
 
-/**
- * Open the non-modal floating recap card for a given session.
- * @param {string} sessionId
- * @param {string} [displayTitle]
- * @param {{ autoGenerate?: boolean, followActive?: boolean }} [opts]
- */
-export function openRecapFor(sessionId, displayTitle = '', opts = {}) {
-  if (!sessionId) return
-  const nextDots = { ...storeState.readyDots }
-  delete nextDots[sessionId]
-  updateStore({
-    open: true,
-    sessionId,
-    displayTitle: displayTitle || '',
-    autoGenerate: opts.autoGenerate !== false,
-    followActive: opts.followActive !== false,
-    readyDots: nextDots,
-  })
-}
-
-/**
- * Toggle the non-modal floating recap card for the active session.
- * @param {string} sessionId
- */
-export function toggleRecapFor(sessionId) {
-  if (!sessionId) return
-  if (storeState.open && storeState.sessionId === sessionId) {
-    closeRecap()
-    return
-  }
-  openRecapFor(sessionId, '', { autoGenerate: true, followActive: true })
-}
-
-/** Collapse the non-modal floating recap card back into the resident header status pill. */
+/** Collapse the expanded recap back to its folded right-margin card state. */
 export function closeRecap() {
-  if (!storeState.open) return
-  updateStore({ open: false })
+  const target = storeState.peekSessionId || storeState.activeSessionId
+  const patch = {}
+  if (storeState.peekSessionId) {
+    patch.peekSessionId = ''
+    patch.peekDisplayTitle = ''
+  }
+  if (target && storeState.panelExpanded[target]) {
+    patch.panelExpanded = { ...storeState.panelExpanded, [target]: false }
+  }
+  if (Object.keys(patch).length > 0) updateStore(patch)
 }
 
-// ── Transport & helpers ─────────────────────────────────────────────────────
+// ── Transport & formatting helpers ──────────────────────────────────────────
 
 function fallbackRecapPost(endpoint, payload, signal) {
   const fetcher = globalThis.__DSH_TRANSPORT__?.fetch ?? fetch
@@ -325,7 +346,7 @@ function formatFreshness(meta, newEventCount, lang, t) {
   return t('recap.freshnessNoNew', { time: displayTime })
 }
 
-function jumpToSession(ctx, targetId, syncFloating = true) {
+function jumpToSession(ctx, targetId) {
   if (!targetId) return
   try {
     const uiWorkspace = typeof ctx?.get === 'function' ? ctx.get('uiWorkspace') : ctx?.uiWorkspace
@@ -336,15 +357,24 @@ function jumpToSession(ctx, targetId, syncFloating = true) {
       sessions?.open?.(targetId)
     }
   } catch {}
-  if (syncFloating && !storeState.panelHosted) {
-    openRecapFor(targetId, '', { autoGenerate: false, followActive: true })
-  } else {
-    closeRecap()
-  }
+  updateStore({
+    peekSessionId: '',
+    peekDisplayTitle: '',
+    panelExpanded: { ...storeState.panelExpanded, [targetId]: true },
+  })
 }
 
 function fallbackTranslator(key) {
   return key
+}
+
+function readSessionActivityKey(useSession) {
+  if (typeof useSession !== 'function') return ''
+  try {
+    return useSession((s) => `${s?.openState ?? ''}:${s?.running ? 1 : 0}:${s?.seq ?? ''}`)
+  } catch {
+    return ''
+  }
 }
 
 // ── Safe lightweight Markdown renderer (no dangerouslySetInnerHTML) ─────────
@@ -527,42 +557,159 @@ function ChevronIcon({ up = false }) {
   )
 }
 
-function ChevronDownIcon() {
-  return <ChevronIcon up={false} />
+// ── Esc layering & right-margin dock geometry helpers ───────────────────────
+
+function isVisiblePopup(el) {
+  if (!el || typeof el.getClientRects !== 'function') return false
+  if (el.getClientRects().length === 0) return false
+  const style = globalThis.getComputedStyle?.(el)
+  if (!style) return true
+  return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
 }
 
-// ── Header status hydration & idle silent auto-recap ────────────────────────
+function findCommonAncestor(a, b) {
+  if (!a || !b) return null
+  const ancestors = new Set()
+  for (let node = a; node; node = node.parentElement) ancestors.add(node)
+  for (let node = b; node; node = node.parentElement) {
+    if (ancestors.has(node)) return node
+  }
+  return null
+}
 
-function useSessionRecapSummary(sessionId, { apiFetch, activityKey }) {
+function getEffectiveZIndex(el, stopAncestor) {
+  let result = null
+  let curr = el
+  while (curr && curr !== stopAncestor && curr.nodeType === 1) {
+    const raw = globalThis.getComputedStyle?.(curr)?.zIndex
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isFinite(parsed)) result = parsed
+    curr = curr.parentElement
+  }
+  return result
+}
+
+function isAfterInDom(cardEl, el) {
+  if (!cardEl || typeof cardEl.compareDocumentPosition !== 'function') return false
+  const mask = globalThis.Node?.DOCUMENT_POSITION_FOLLOWING ?? DOC_POS_FOLLOWING
+  return Boolean(cardEl.compareDocumentPosition(el) & mask)
+}
+
+function isPopupAboveCard(el, cardEl) {
+  if (!isVisiblePopup(el)) return false
+  if (cardEl && cardEl.contains(el)) return true
+  const common = findCommonAncestor(cardEl, el)
+  const ownZ = (cardEl ? getEffectiveZIndex(cardEl, common) : null) ?? DEFAULT_DOCK_Z
+  const popupZ = getEffectiveZIndex(el, common)
+  if (popupZ === null) return false
+  if (popupZ > ownZ) return true
+  return popupZ === ownZ && isAfterInDom(cardEl, el)
+}
+
+function hasOverlayingPopup(cardEl) {
+  if (typeof document === 'undefined') return false
+  const popups = document.querySelectorAll(POPUP_SELECTOR)
+  for (const el of popups) {
+    if (el === cardEl || (cardEl && el.contains(cardEl))) continue
+    if (isPopupAboveCard(el, cardEl)) return true
+  }
+  return false
+}
+
+function shouldHandleEscape(event, cardEl) {
+  if (event.key !== 'Escape' || event.defaultPrevented) return false
+  return !hasOverlayingPopup(cardEl)
+}
+
+function measureHeaderBottom(container) {
+  const header = container?.querySelector?.('header') ?? document.querySelector('main header')
+  const tablist = container?.querySelector?.('[role="tablist"]')
+  const headerBottom = header ? header.getBoundingClientRect().bottom : 0
+  const tabBottom = tablist ? tablist.getBoundingClientRect().bottom : 0
+  return Math.max(76, Math.round(Math.max(headerBottom, tabBottom)))
+}
+
+function computeDockGeometry() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return { top: 88, right: 12, maxHeight: 560, fitsDocked: true }
+  }
+  const scroll = document.querySelector('[data-conversation-scroll]')
+  const container =
+    scroll ??
+    document.querySelector('[data-conversation-content]') ??
+    document.querySelector('main')
+  if (!container)
+    return { top: 88, right: 12, maxHeight: 560, fitsDocked: window.innerWidth >= 1280 }
+
+  const rect = container.getBoundingClientRect()
+  if (rect.width === 0 && rect.height === 0) {
+    return { top: 88, right: 12, maxHeight: 560, fitsDocked: window.innerWidth >= 1280 }
+  }
+  const top =
+    scroll && rect.top >= 48 ? Math.round(rect.top + 12) : measureHeaderBottom(container) + 12
+  const right = Math.max(8, Math.round(window.innerWidth - rect.right + 12))
+  const maxHeight = Math.max(220, Math.round(rect.bottom - top - 168))
+  const fitsDocked = rect.width >= DOCK_MIN_VIEWPORT_WIDTH
+  return { top, right, maxHeight, fitsDocked }
+}
+
+function useRightMarginDockGeometry() {
+  const [geo, setGeo] = useState(computeDockGeometry)
+
   useEffect(() => {
-    if (!sessionId) return undefined
-    let disposed = false
-    let controller = null
-
-    const probe = async () => {
-      controller?.abort()
-      controller = new AbortController()
-      const res = await postJson(
-        apiFetch,
-        '/api/session-recap/recap/get',
-        { sessionId },
-        controller.signal,
+    const sync = () => {
+      const next = computeDockGeometry()
+      setGeo((prev) =>
+        prev.top === next.top &&
+        prev.right === next.right &&
+        prev.maxHeight === next.maxHeight &&
+        prev.fitsDocked === next.fitsDocked
+          ? prev
+          : next,
       )
-      if (disposed || controller.signal.aborted || !res?.ok) return
-      recordRecapResponse(sessionId, res, Boolean(res.exists))
     }
+    sync()
+    globalThis.addEventListener?.('resize', sync)
 
-    void probe()
-    const onFocus = () => void probe()
-    globalThis.addEventListener?.('focus', onFocus)
+    let ro = null
+    if (typeof ResizeObserver === 'function' && typeof document !== 'undefined') {
+      const target =
+        document.querySelector('[data-conversation-scroll]') ??
+        document.querySelector('[data-conversation-content]') ??
+        document.querySelector('main') ??
+        document.body
+      if (target) {
+        ro = new ResizeObserver(sync)
+        ro.observe(target)
+      }
+    }
 
     return () => {
-      disposed = true
-      controller?.abort()
-      globalThis.removeEventListener?.('focus', onFocus)
+      globalThis.removeEventListener?.('resize', sync)
+      ro?.disconnect()
     }
-  }, [sessionId, apiFetch, activityKey])
+  }, [])
+
+  return geo
 }
+
+function useStandaloneGutterReserve(active) {
+  useEffect(() => {
+    if (!active || typeof document === 'undefined') return undefined
+    const content = document.querySelector(
+      '[data-conversation-content]:not([data-conversation-variant="embedded"])',
+    )
+    if (!content) return undefined
+    const prev = content.style.getPropertyValue('--dsh-chat-end-reserve')
+    content.style.setProperty('--dsh-chat-end-reserve', '348px')
+    return () => {
+      if (prev) content.style.setProperty('--dsh-chat-end-reserve', prev)
+      else content.style.removeProperty('--dsh-chat-end-reserve')
+    }
+  }, [active])
+}
+
+// ── Live data hydration, idle auto-recap & copy feedback ────────────────────
 
 function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes, onGenerated }) {
   const onGeneratedRef = useRef(onGenerated)
@@ -623,176 +770,7 @@ function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes, 
   }, [enabled, sessionId, apiFetch, getLang, idleMinutes])
 }
 
-// ── Pinned compact branch lineage strip ─────────────────────────────────────
-
-function LineageStrip({ parent, siblings, ctx, t, className, syncFloating }) {
-  const sibList = Array.isArray(siblings) ? siblings : []
-  const parentRef = parent && parent.id ? parent : null
-  if (!parentRef && sibList.length === 0) return null
-
-  return (
-    <div className={className} data-dsh-recap-family="">
-      {parentRef && (
-        <div className="dsh-recap-family-group">
-          <span className="dsh-recap-family-label">⑂ {t('recap.lineageParent')}</span>
-          <button
-            type="button"
-            data-dsh-recap-jump={parentRef.id}
-            title={parentRef.title || t('recap.untitled')}
-            onClick={() => jumpToSession(ctx, parentRef.id, syncFloating)}
-          >
-            <span>{parentRef.title || t('recap.untitled')}</span>
-            <span aria-hidden="true">↗</span>
-          </button>
-        </div>
-      )}
-      {sibList.length > 0 && (
-        <div className="dsh-recap-family-group">
-          <span className="dsh-recap-family-label">{t('recap.lineageSiblings')}</span>
-          {sibList.map((sib) => (
-            <button
-              key={sib.id}
-              type="button"
-              data-dsh-recap-jump={sib.id}
-              title={sib.title || t('recap.untitled')}
-              onClick={() => jumpToSession(ctx, sib.id, syncFloating)}
-            >
-              <span>{sib.title || t('recap.untitled')}</span>
-              <span aria-hidden="true">↗</span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function BranchFamilyStrip({ meta, ctx, t }) {
-  if (!meta?.isFork) return null
-  return (
-    <LineageStrip
-      parent={meta.parent}
-      siblings={meta.siblings}
-      ctx={ctx}
-      t={t}
-      className="dsh-recap-family"
-      syncFloating={true}
-    />
-  )
-}
-
-// ── Esc layering & anchor positioning helpers ───────────────────────────────
-
-function isVisiblePopup(el) {
-  if (!el || typeof el.getClientRects !== 'function') return false
-  if (el.getClientRects().length === 0) return false
-  const style = globalThis.getComputedStyle?.(el)
-  if (!style) return true
-  return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
-}
-
-function findCommonAncestor(a, b) {
-  if (!a || !b) return null
-  const ancestors = new Set()
-  for (let node = a; node; node = node.parentElement) ancestors.add(node)
-  for (let node = b; node; node = node.parentElement) {
-    if (ancestors.has(node)) return node
-  }
-  return null
-}
-
-function getEffectiveZIndex(el, stopAncestor) {
-  let result = null
-  let curr = el
-  while (curr && curr !== stopAncestor && curr.nodeType === 1) {
-    const raw = globalThis.getComputedStyle?.(curr)?.zIndex
-    const parsed = Number.parseInt(raw, 10)
-    if (Number.isFinite(parsed)) result = parsed
-    curr = curr.parentElement
-  }
-  return result
-}
-
-function isAfterInDom(cardEl, el) {
-  if (!cardEl || typeof cardEl.compareDocumentPosition !== 'function') return false
-  const mask = globalThis.Node?.DOCUMENT_POSITION_FOLLOWING ?? DOC_POS_FOLLOWING
-  return Boolean(cardEl.compareDocumentPosition(el) & mask)
-}
-
-function isPopupAboveCard(el, cardEl) {
-  if (!isVisiblePopup(el)) return false
-  if (cardEl && cardEl.contains(el)) return true
-  const common = findCommonAncestor(cardEl, el)
-  const ownZ = (cardEl ? getEffectiveZIndex(cardEl, common) : null) ?? DEFAULT_CARD_Z
-  const popupZ = getEffectiveZIndex(el, common)
-  if (popupZ === null) return false
-  if (popupZ > ownZ) return true
-  return popupZ === ownZ && isAfterInDom(cardEl, el)
-}
-
-function hasOverlayingPopup(cardEl) {
-  if (typeof document === 'undefined') return false
-  const popups = document.querySelectorAll(POPUP_SELECTOR)
-  for (const el of popups) {
-    if (el === cardEl || (cardEl && el.contains(cardEl))) continue
-    if (isPopupAboveCard(el, cardEl)) return true
-  }
-  return false
-}
-
-function shouldHandleEscape(event, cardEl) {
-  if (event.key !== 'Escape' || event.defaultPrevented) return false
-  return !hasOverlayingPopup(cardEl)
-}
-
-function computeAnchorPosition() {
-  if (typeof document === 'undefined' || typeof window === 'undefined') {
-    return { top: 52, right: 12 }
-  }
-  const pill = document.querySelector('[data-dsh-recap-pill]')
-  if (!pill) return { top: 52, right: 12 }
-  const rect = pill.getBoundingClientRect()
-  if (rect.width === 0 && rect.height === 0) return { top: 52, right: 12 }
-  const top = Math.max(12, Math.round(rect.bottom + 8))
-  return { top, right: 12 }
-}
-
-function useTopRightAnchor() {
-  const [pos, setPos] = useState(computeAnchorPosition)
-
-  useEffect(() => {
-    const sync = () => {
-      const next = computeAnchorPosition()
-      setPos((prev) => (prev.top === next.top && prev.right === next.right ? prev : next))
-    }
-    sync()
-    globalThis.addEventListener?.('resize', sync)
-
-    let ro = null
-    if (typeof ResizeObserver === 'function' && typeof document !== 'undefined') {
-      const pill = document.querySelector('[data-dsh-recap-pill]')
-      const observeTarget = pill?.closest('header') ?? pill?.parentElement ?? document.body
-      if (observeTarget) {
-        ro = new ResizeObserver(sync)
-        ro.observe(observeTarget)
-      }
-    }
-
-    return () => {
-      globalThis.removeEventListener?.('resize', sync)
-      ro?.disconnect()
-    }
-  }, [])
-
-  return pos
-}
-
-// ── Non-modal floating recap card data & view ───────────────────────────────
-
-function useRecapCardData(
-  sessionId,
-  { autoGenerate, apiFetch, getLang, t, liveSync, activityKey },
-) {
+function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   const [markdown, setMarkdown] = useState('')
   const [meta, setMeta] = useState(null)
   const [newEventCount, setNewEventCount] = useState(0)
@@ -817,10 +795,10 @@ function useRecapCardData(
   )
 
   const applyProbe = useCallback(
-    (saved, clearDot = false) => {
+    (saved) => {
       if (!saved?.ok) return
       if (saved.exists) {
-        applySuccess(saved, clearDot)
+        applySuccess(saved, false)
         return
       }
       recordRecapResponse(sessionId, saved, false)
@@ -887,29 +865,14 @@ function useRecapCardData(
       )
       if (controller.signal.aborted || seq !== reqSeqRef.current) return
       if (saved?.ok && saved.exists) {
-        applySuccess(saved, !liveSync)
+        applySuccess(saved, false)
         setLoading(false)
         return
       }
       if (saved?.ok) recordRecapResponse(sessionId, saved, false)
-      if (!autoGenerate) {
-        setMarkdown('')
-        setMeta(null)
-        setNewEventCount(typeof saved?.newEventCount === 'number' ? saved.newEventCount : 0)
-        setLoading(false)
-        return
-      }
-      setGenerating(sessionId, true)
-      const generated = await postJson(
-        apiFetch,
-        '/api/session-recap/recap',
-        { sessionId, refresh: false, language: getLang() },
-        controller.signal,
-      )
-      setGenerating(sessionId, false)
-      if (controller.signal.aborted || seq !== reqSeqRef.current) return
-      if (generated?.ok) applySuccess(generated, true)
-      else applyFailure(generated)
+      setMarkdown('')
+      setMeta(null)
+      setNewEventCount(typeof saved?.newEventCount === 'number' ? saved.newEventCount : 0)
       setLoading(false)
     })()
 
@@ -917,10 +880,10 @@ function useRecapCardData(
       setGenerating(sessionId, false)
       controller.abort()
     }
-  }, [sessionId, autoGenerate, liveSync, apiFetch, getLang, applySuccess, applyFailure])
+  }, [sessionId, apiFetch, applySuccess])
 
   useEffect(() => {
-    if (!liveSync || !sessionId) return undefined
+    if (!sessionId) return undefined
     let disposed = false
     let probeController = null
 
@@ -934,7 +897,7 @@ function useRecapCardData(
         probeController.signal,
       )
       if (disposed || probeController.signal.aborted) return
-      applyProbe(saved, false)
+      applyProbe(saved)
     }
 
     const currentKey = `${sessionId}:${activityKey ?? ''}`
@@ -950,7 +913,7 @@ function useRecapCardData(
       probeController?.abort()
       globalThis.removeEventListener?.('focus', onFocus)
     }
-  }, [liveSync, sessionId, activityKey, apiFetch, applyProbe])
+  }, [sessionId, activityKey, apiFetch, applyProbe])
 
   return {
     markdown,
@@ -962,46 +925,6 @@ function useRecapCardData(
     regenerate,
     applyExternal: applySuccess,
   }
-}
-
-function RecapBody({ data, t, onGenerate }) {
-  const { loading, markdown, isRegenerating, error } = data
-  return (
-    <div className="dsh-recap-body">
-      {loading && !markdown && <div className="dsh-recap-status">{t('recap.loading')}</div>}
-      {loading && markdown && isRegenerating && (
-        <div className="dsh-recap-refreshing" role="status">
-          {t('recap.refreshing')}
-        </div>
-      )}
-      {markdown && (
-        <div className="dsh-recap-md" data-refreshing={isRegenerating ? 'true' : undefined}>
-          {renderMarkdown(markdown)}
-        </div>
-      )}
-      {!loading && !markdown && error && (
-        <div className="dsh-recap-status" role="alert" data-dsh-recap-error="">
-          <div style={{ fontWeight: 600, marginBottom: '6px' }}>{t('recap.failed')}</div>
-          <div style={{ marginBottom: '10px' }}>{error}</div>
-          <button type="button" className="dsh-recap-btn" onClick={onGenerate}>
-            {t('recap.retry')}
-          </button>
-        </div>
-      )}
-      {!loading && !markdown && !error && (
-        <div className="dsh-recap-status">
-          <div style={{ marginBottom: '10px' }}>{t('recap.unsavedHint')}</div>
-          <button
-            type="button"
-            className="dsh-recap-btn dsh-recap-btn-primary"
-            onClick={onGenerate}
-          >
-            {t('recap.generate')}
-          </button>
-        </div>
-      )}
-    </div>
-  )
 }
 
 function useCopyFeedback(text) {
@@ -1022,138 +945,49 @@ function useCopyFeedback(text) {
   return { copied, copy }
 }
 
-function RecapFloatingCard({ sessionId, displayTitle, autoGenerate, ctx, apiFetch, t, getLang }) {
-  const cardRef = useRef(null)
-  const pos = useTopRightAnchor()
-  const data = useRecapCardData(sessionId, { autoGenerate, apiFetch, getLang, t })
-  const { copied, copy } = useCopyFeedback(data.markdown)
+// ── Unified SessionPanel / Right-Margin Card UI ─────────────────────────────
 
-  useEffect(() => {
-    const onKeyDown = (event) => {
-      if (!shouldHandleEscape(event, cardRef.current)) return
-      event.preventDefault()
-      event.stopPropagation()
-      closeRecap()
-    }
-    globalThis.addEventListener?.('keydown', onKeyDown, true)
-    return () => globalThis.removeEventListener?.('keydown', onKeyDown, true)
-  }, [])
-
-  const handleGenerate = () => {
-    void data.regenerate(Boolean(data.markdown))
-  }
-
-  const freshnessText =
-    formatFreshness(data.meta, data.newEventCount, getLang(), t) ||
-    (!data.loading ? t('recap.statusUnsaved') : '')
-  const headingSubtitle = data.meta?.title || displayTitle || ''
-  const hasMarkdown = Boolean(data.markdown)
-  const regenDisabled = data.loading || (hasMarkdown && data.newEventCount === 0)
-  const turnsLabel = formatTurnsLabel(data.meta, t)
-  const modelLabel = shortModelName(data.meta?.model)
+function LineageStrip({ parent, siblings, ctx, t }) {
+  const sibList = Array.isArray(siblings) ? siblings : []
+  const parentRef = parent && parent.id ? parent : null
+  if (!parentRef && sibList.length === 0) return null
 
   return (
-    <aside
-      ref={cardRef}
-      data-dsh-recap-card=""
-      data-dsh-recap-session={sessionId}
-      role="region"
-      aria-label={t('recap.title')}
-      style={{
-        '--dsh-recap-card-top': `${pos.top}px`,
-        '--dsh-recap-card-right': `${pos.right}px`,
-      }}
-    >
-      <div className="dsh-recap-head">
-        <div className="dsh-recap-head-left">
-          <RecapIcon size={14} />
-          <h2 className="dsh-recap-head-title">{t('recap.title')}</h2>
-          {headingSubtitle && (
-            <span className="dsh-recap-head-sub" title={headingSubtitle}>
-              {headingSubtitle}
-            </span>
-          )}
-          {(turnsLabel || modelLabel) && (
-            <span className="dsh-recap-telemetry" data-dsh-recap-telemetry="">
-              {turnsLabel && <span className="dsh-recap-chip">{turnsLabel}</span>}
-              {modelLabel && (
-                <span className="dsh-recap-chip dsh-recap-chip-mono" title={data.meta?.model}>
-                  {modelLabel}
-                </span>
-              )}
-            </span>
-          )}
-        </div>
-        <div className="dsh-recap-head-right">
-          {hasMarkdown && (
-            <button
-              type="button"
-              className="dsh-recap-icon-btn"
-              data-dsh-recap-copy=""
-              title={t('recap.copy')}
-              onClick={copy}
-            >
-              {copied ? t('recap.copied') : t('recap.copy')}
-            </button>
-          )}
+    <div className="dsh-recap-panel-lineage" data-dsh-recap-family="">
+      {parentRef && (
+        <div className="dsh-recap-family-group">
+          <span className="dsh-recap-family-label">⑂ {t('recap.lineageParent')}</span>
           <button
             type="button"
-            className="dsh-recap-close"
-            aria-label={t('recap.close')}
-            title={t('recap.close')}
-            onClick={closeRecap}
+            data-dsh-recap-jump={parentRef.id}
+            title={parentRef.title || t('recap.untitled')}
+            onClick={() => jumpToSession(ctx, parentRef.id)}
           >
-            ×
-          </button>
-        </div>
-      </div>
-
-      <BranchFamilyStrip meta={data.meta} ctx={ctx} t={t} />
-
-      <RecapBody data={data} t={t} onGenerate={handleGenerate} />
-
-      {hasMarkdown && data.error && (
-        <div className="dsh-recap-error-bar" role="alert" data-dsh-recap-error="">
-          <span className="dsh-recap-error-text">{data.error}</span>
-          <button
-            type="button"
-            className="dsh-recap-btn"
-            disabled={data.loading}
-            onClick={handleGenerate}
-          >
-            {t('recap.retry')}
+            <span>{parentRef.title || t('recap.untitled')}</span>
+            <span aria-hidden="true">↗</span>
           </button>
         </div>
       )}
-
-      <div className="dsh-recap-foot" data-dsh-recap-statusbar="">
-        <span className="dsh-recap-freshness">{freshnessText}</span>
-        <div className="dsh-recap-actions">
-          <button
-            type="button"
-            className="dsh-recap-btn"
-            data-dsh-recap-keep=""
-            onClick={closeRecap}
-          >
-            {t('recap.keep')}
-          </button>
-          <button
-            type="button"
-            className="dsh-recap-btn dsh-recap-btn-primary"
-            data-dsh-recap-regen=""
-            disabled={regenDisabled}
-            title={regenDisabled && !data.loading ? t('recap.noNewTooltip') : undefined}
-            onClick={handleGenerate}
-          >
-            {hasMarkdown ? t('recap.regenerate') : t('recap.generate')}
-          </button>
+      {sibList.length > 0 && (
+        <div className="dsh-recap-family-group">
+          <span className="dsh-recap-family-label">{t('recap.lineageSiblings')}</span>
+          {sibList.map((sib) => (
+            <button
+              key={sib.id}
+              type="button"
+              data-dsh-recap-jump={sib.id}
+              title={sib.title || t('recap.untitled')}
+              onClick={() => jumpToSession(ctx, sib.id)}
+            >
+              <span>{sib.title || t('recap.untitled')}</span>
+              <span aria-hidden="true">↗</span>
+            </button>
+          ))}
         </div>
-      </div>
-    </aside>
+      )}
+    </div>
   )
 }
-
-// ── Native DSH 0.3.0+ SessionPanel embedded recap section ───────────────────
 
 function formatPanelBadge({ isGenerating, hasDot, summary, t }) {
   if (isGenerating) return { text: '…', stale: false }
@@ -1202,14 +1036,7 @@ function PanelExpandedContent({ data, ctx, t, getLang, onGenerate, onCollapse })
 
   return (
     <div className="dsh-recap-panel-expanded" data-dsh-recap-panel-expanded="">
-      <LineageStrip
-        parent={data.meta?.parent}
-        siblings={data.meta?.siblings}
-        ctx={ctx}
-        t={t}
-        className="dsh-recap-panel-lineage"
-        syncFloating={false}
-      />
+      <LineageStrip parent={data.meta?.parent} siblings={data.meta?.siblings} ctx={ctx} t={t} />
       {data.loading && data.isRegenerating && (
         <div className="dsh-recap-refreshing" role="status">
           {t('recap.refreshing')}
@@ -1279,14 +1106,7 @@ function PanelCompactSummary({ data, summary, ctx, t, getLang, onExpand, onGener
   if (!hasMarkdown) {
     return (
       <>
-        <LineageStrip
-          parent={parent}
-          siblings={null}
-          ctx={ctx}
-          t={t}
-          className="dsh-recap-panel-lineage"
-          syncFloating={false}
-        />
+        <LineageStrip parent={parent} siblings={null} ctx={ctx} t={t} />
         <div data-session-panel-row="">
           <button
             type="button"
@@ -1315,14 +1135,7 @@ function PanelCompactSummary({ data, summary, ctx, t, getLang, onExpand, onGener
 
   return (
     <>
-      <LineageStrip
-        parent={parent}
-        siblings={data.meta?.siblings}
-        ctx={ctx}
-        t={t}
-        className="dsh-recap-panel-lineage"
-        syncFloating={false}
-      />
+      <LineageStrip parent={parent} siblings={data.meta?.siblings} ctx={ctx} t={t} />
       <div data-session-panel-row="">
         <button
           type="button"
@@ -1356,7 +1169,7 @@ function PanelCompactSummary({ data, summary, ctx, t, getLang, onExpand, onGener
 
 function SessionPanelRecapBody({
   sessionId,
-  useSession,
+  activityKey,
   ctx,
   apiFetch,
   t,
@@ -1365,26 +1178,15 @@ function SessionPanelRecapBody({
   autoRecapIdleMinutes,
 }) {
   const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
-  const activityKey = readSessionActivityKey(useSession)
-  const data = useRecapCardData(sessionId, {
-    autoGenerate: false,
-    liveSync: true,
-    activityKey,
-    apiFetch,
-    getLang,
-    t,
-  })
-  const lastGenReqRef = useRef(snap.panelGenerateReq[sessionId] ?? 0)
-
-  useEffect(() => {
-    syncActiveSession(sessionId)
-  }, [sessionId])
+  const data = useRecapCardData(sessionId, { activityKey, apiFetch, getLang, t })
+  const { applyExternal } = data
+  const lastGenReqRef = useRef(0)
 
   const handleAutoGenerated = useCallback(
     (generated) => {
-      data.applyExternal(generated, false)
+      applyExternal(generated, false)
     },
-    [data],
+    [applyExternal],
   )
 
   useIdleAutoRecap(sessionId, {
@@ -1397,9 +1199,9 @@ function SessionPanelRecapBody({
 
   const genReq = snap.panelGenerateReq[sessionId] ?? 0
   useEffect(() => {
-    if (genReq === lastGenReqRef.current) return
+    if (genReq === lastGenReqRef.current || data.loading) return
     lastGenReqRef.current = genReq
-    if (!data.loading && !data.markdown) {
+    if (!data.markdown) {
       void data.regenerate(false)
     }
   }, [genReq, data])
@@ -1441,50 +1243,138 @@ function SessionPanelRecapBody({
   )
 }
 
-// ── Header status pill label & badge helpers (DSH 0.2.2 fallback) ───────────
-
-function formatPillState({ isGenerating, hasDot, summary, lang, t }) {
-  if (isGenerating) return { label: t('recap.pillLoading'), badge: '', stale: false }
-  if (summary?.exists) {
-    const label = summary.headline || (hasDot ? t('recap.pillReady') : t('recap.pillRecapped'))
-    if (summary.newEventCount > 0) {
-      return { label, badge: `+${summary.newEventCount}`, stale: true }
-    }
-    const ts = parseTimestamp(summary.generatedAt)
-    const badge = hasDot
-      ? t('recap.pillReady')
-      : ts !== null
-        ? relativeTime(ts, Date.now(), lang)
-        : ''
-    return { label, badge, stale: Boolean(hasDot) }
-  }
-  if (summary?.isFork && (summary.totalTurns ?? 0) > 0) {
-    return {
-      label: t('recap.pillForkTurns', {
-        own: summary.ownTurns ?? 0,
-        inherited: summary.inheritedTurns ?? 0,
-      }),
-      badge: '',
-      stale: false,
-    }
-  }
-  if ((summary?.totalTurns ?? 0) > 0) {
-    return {
-      label: t('recap.pillIdleTurns', { count: summary.totalTurns }),
-      badge: '',
-      stale: false,
-    }
-  }
-  return { label: t('recap.pillIdle'), badge: '', stale: false }
+function PanelTrailingBadge({ sessionId, t }) {
+  const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
+  if (!sessionId) return null
+  const hasDot = Boolean(snap.readyDots[sessionId])
+  const isGenerating = Boolean(snap.generating[sessionId])
+  const summary = snap.summaries[sessionId]
+  const badge = formatPanelBadge({ isGenerating, hasDot, summary, t })
+  if (!badge.text && !hasDot) return null
+  return (
+    <span
+      className="dsh-recap-panel-count"
+      data-stale={badge.stale ? 'true' : undefined}
+      data-dsh-recap-panel-count=""
+    >
+      {hasDot && <span className="dsh-recap-pill-dot" aria-hidden="true" />}
+      <span>{badge.text}</span>
+    </span>
+  )
 }
 
-function readSessionActivityKey(useSession) {
-  if (typeof useSession !== 'function') return ''
-  try {
-    return useSession((s) => `${s?.openState ?? ''}:${s?.running ? 1 : 0}:${s?.seq ?? ''}`)
-  } catch {
-    return ''
+function StandaloneRecapDock({
+  sessionId,
+  activityKey,
+  isPeeking,
+  peekTitle,
+  ctx,
+  apiFetch,
+  t,
+  getLang,
+  autoRecap,
+  autoRecapIdleMinutes,
+}) {
+  const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
+  const dockRef = useRef(null)
+  const geo = useRightMarginDockGeometry()
+  const isExpanded = Boolean(snap.panelExpanded[sessionId])
+  const sectionFolded =
+    !isPeeking &&
+    !isExpanded &&
+    (snap.standaloneFolded !== null ? snap.standaloneFolded : !geo.fitsDocked)
+
+  useStandaloneGutterReserve(!snap.panelHosted && geo.fitsDocked && !sectionFolded)
+
+  useEffect(() => {
+    if (!isExpanded && !isPeeking) return undefined
+    const onKeyDown = (event) => {
+      if (!shouldHandleEscape(event, dockRef.current)) return
+      event.preventDefault()
+      event.stopPropagation()
+      closeRecap()
+    }
+    globalThis.addEventListener?.('keydown', onKeyDown, true)
+    return () => globalThis.removeEventListener?.('keydown', onKeyDown, true)
+  }, [isExpanded, isPeeking])
+
+  const toggleSectionFold = () => {
+    if (sectionFolded) {
+      setStandaloneFolded(false)
+    } else {
+      if (isExpanded) setPanelExpanded(sessionId, false)
+      setStandaloneFolded(true)
+    }
   }
+
+  return (
+    <aside
+      ref={dockRef}
+      data-dsh-recap-standalone=""
+      data-dsh-recap-session={sessionId}
+      data-dsh-recap-compact={sectionFolded ? 'true' : undefined}
+      role="region"
+      aria-label={t('recap.title')}
+      style={{
+        '--dsh-recap-dock-top': `${geo.top}px`,
+        '--dsh-recap-dock-right': `${geo.right}px`,
+        '--dsh-recap-dock-max-h': `${geo.maxHeight}px`,
+      }}
+    >
+      <section className="dsh-recap-standalone-section">
+        <div className="dsh-recap-standalone-head">
+          <button
+            type="button"
+            className="dsh-recap-standalone-toggle"
+            data-dsh-recap-standalone-fold=""
+            aria-expanded={!sectionFolded ? 'true' : 'false'}
+            onClick={toggleSectionFold}
+          >
+            <span>{t('recap.title')}</span>
+            <span
+              className="dsh-recap-standalone-chev"
+              data-collapsed={sectionFolded ? 'true' : undefined}
+              aria-hidden="true"
+            >
+              <ChevronIcon up={false} />
+            </span>
+          </button>
+          {isPeeking && peekTitle && (
+            <span className="dsh-recap-standalone-sub" title={peekTitle}>
+              {peekTitle}
+            </span>
+          )}
+          <div className="dsh-recap-standalone-trailing">
+            <PanelTrailingBadge sessionId={sessionId} t={t} />
+            {isPeeking && (
+              <button
+                type="button"
+                className="dsh-recap-standalone-close"
+                aria-label={t('recap.backToActive')}
+                title={t('recap.backToActive')}
+                onClick={closeRecap}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        </div>
+        {!sectionFolded && (
+          <SessionPanelRecapBody
+            key={sessionId}
+            sessionId={sessionId}
+            activityKey={activityKey}
+            ctx={ctx}
+            apiFetch={apiFetch}
+            t={t}
+            getLang={getLang}
+            autoRecap={autoRecap && !isPeeking}
+            autoRecapIdleMinutes={autoRecapIdleMinutes}
+          />
+        )}
+      </section>
+    </aside>
+  )
 }
 
 // ── Slot component factories ────────────────────────────────────────────────
@@ -1502,19 +1392,11 @@ function useCloseMenu(useMenuOpenState) {
 
 /**
  * Mount Recap client slots:
- * - `conversation.session.header.utilities` (resident top-right status pill)
+ * - `conversation.session.panel.section` + `.actions` (native right-margin Session Panel on DSH 0.3+)
+ * - `shell.overlay` (identical right-margin standalone dock when `ui-session-panel` is absent/disabled)
+ * - `conversation.session.header.utilities` (zero-DOM active session context tracker)
  * - `conversation.input.right` (composer quick toggle)
- * - `sidebar.workspaces.session.menu.item` (session "..." menu entry)
- * - `shell.overlay` (non-modal top-right anchored floating card)
- * @param {any} ctx
- * @param {{
- *   t?: Function,
- *   lang?: string,
- *   getLang?: Function,
- *   apiFetch?: Function,
- *   autoRecap?: boolean,
- *   autoRecapIdleMinutes?: number,
- * }} [options]
+ * - `sidebar.workspaces.session.menu.item` (sidebar "..." menu entry)
  */
 export function applyRecapClient(ctx, options = {}) {
   const slots = ctx?.slots
@@ -1527,64 +1409,29 @@ export function applyRecapClient(ctx, options = {}) {
   const autoRecap = options.autoRecap !== false
   const autoRecapIdleMinutes = options.autoRecapIdleMinutes ?? DEFAULT_IDLE_MINUTES
 
-  function HeaderRecapPill({ sessionId, useSession }) {
-    const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
+  function SessionContextTracker({ sessionId, useSession }) {
     const activityKey = readSessionActivityKey(useSession)
-    const fallbackActive = !snap.panelHosted
+    useEffect(() => {
+      if (!sessionId) return undefined
+      setActiveSessionContext(sessionId, activityKey)
+      return undefined
+    }, [sessionId, activityKey])
 
     useEffect(() => {
-      syncActiveSession(sessionId)
+      if (!sessionId) return undefined
+      return () => clearActiveSessionContext(sessionId)
     }, [sessionId])
 
-    useSessionRecapSummary(fallbackActive ? sessionId : '', { apiFetch, activityKey })
-    useIdleAutoRecap(fallbackActive ? sessionId : '', {
-      apiFetch,
-      getLang,
-      enabled: autoRecap && fallbackActive,
-      idleMinutes: autoRecapIdleMinutes,
-    })
-
-    if (!sessionId || snap.panelHosted) return null
-    const expanded = Boolean(snap.open && snap.sessionId === sessionId)
-    const hasDot = Boolean(snap.readyDots[sessionId])
-    const isGenerating = Boolean(snap.generating[sessionId])
-    const summary = snap.summaries[sessionId]
-    const pillState = formatPillState({ isGenerating, hasDot, summary, lang: getLang(), t })
-    const title = expanded ? t('recap.pillCollapseTitle') : t('recap.pillExpandTitle')
-
-    return (
-      <button
-        type="button"
-        data-dsh-recap-pill=""
-        aria-expanded={expanded ? 'true' : 'false'}
-        aria-label={title}
-        title={summary?.headline ? `${summary.headline} — ${title}` : title}
-        onClick={() => toggleRecapFor(sessionId)}
-      >
-        <RecapIcon size={13} />
-        {hasDot && <span className="dsh-recap-pill-dot" aria-hidden="true" />}
-        {summary?.isFork && (
-          <span className="dsh-recap-pill-fork" aria-hidden="true">
-            ⑂
-          </span>
-        )}
-        <span className="dsh-recap-pill-label">{pillState.label}</span>
-        {pillState.badge && (
-          <span className="dsh-recap-pill-badge" data-stale={pillState.stale ? 'true' : undefined}>
-            {pillState.badge}
-          </span>
-        )}
-        <ChevronDownIcon />
-      </button>
-    )
+    return null
   }
 
   function SessionPanelRecapSection({ sessionId, useSession }) {
+    const activityKey = readSessionActivityKey(useSession)
     return (
       <SessionPanelRecapBody
         key={sessionId || 'none'}
         sessionId={sessionId}
-        useSession={useSession}
+        activityKey={activityKey}
         ctx={ctx}
         apiFetch={apiFetch}
         t={t}
@@ -1596,31 +1443,13 @@ export function applyRecapClient(ctx, options = {}) {
   }
 
   function SessionPanelRecapActions({ sessionId }) {
-    const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
-    if (!sessionId) return null
-    const hasDot = Boolean(snap.readyDots[sessionId])
-    const isGenerating = Boolean(snap.generating[sessionId])
-    const summary = snap.summaries[sessionId]
-    const badge = formatPanelBadge({ isGenerating, hasDot, summary, t })
-    if (!badge.text && !hasDot) return null
-    return (
-      <span
-        className="dsh-recap-panel-count"
-        data-stale={badge.stale ? 'true' : undefined}
-        data-dsh-recap-panel-count=""
-      >
-        {hasDot && <span className="dsh-recap-pill-dot" aria-hidden="true" />}
-        <span>{badge.text}</span>
-      </span>
-    )
+    return <PanelTrailingBadge sessionId={sessionId} t={t} />
   }
 
   function RecapButton({ sessionId }) {
     const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
     const hasDot = Boolean(sessionId && snap.readyDots[sessionId])
-    const active = snap.panelHosted
-      ? Boolean(sessionId && snap.panelExpanded[sessionId])
-      : Boolean(sessionId && snap.open && snap.sessionId === sessionId)
+    const active = Boolean(sessionId && snap.panelExpanded[sessionId])
     const label = hasDot ? t('recap.buttonReadyTitle') : t('recap.buttonTitle')
 
     return (
@@ -1630,10 +1459,7 @@ export function applyRecapClient(ctx, options = {}) {
         data-active={active ? 'true' : undefined}
         title={label}
         aria-label={label}
-        onClick={() => {
-          if (snap.panelHosted) toggleSessionPanelRecap(sessionId)
-          else toggleRecapFor(sessionId)
-        }}
+        onClick={() => toggleActiveRecap(sessionId)}
       >
         <RecapIcon size={16} />
         {hasDot && <span data-dsh-recap-dot="" aria-hidden="true" />}
@@ -1646,11 +1472,7 @@ export function applyRecapClient(ctx, options = {}) {
     const handleClick = (event) => {
       event.stopPropagation()
       closeMenu()
-      if (storeState.panelHosted && storeState.activeSessionId === sessionId) {
-        expandSessionPanelRecap(sessionId, !storeState.summaries[sessionId]?.exists)
-        return
-      }
-      openRecapFor(sessionId, displayTitle || '', { autoGenerate: true, followActive: false })
+      openRecapFor(sessionId, displayTitle || '', { autoGenerate: true })
     }
 
     return (
@@ -1663,17 +1485,21 @@ export function applyRecapClient(ctx, options = {}) {
 
   function RecapOverlay() {
     const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
-    if (!snap.open || !snap.sessionId) return null
+    const isPeeking = Boolean(snap.peekSessionId && snap.peekSessionId !== snap.activeSessionId)
+    if (!isPeeking && (snap.panelHosted || !snap.activeSessionId)) return null
+    const targetSessionId = isPeeking ? snap.peekSessionId : snap.activeSessionId
     return (
-      <RecapFloatingCard
-        key={snap.sessionId}
-        sessionId={snap.sessionId}
-        displayTitle={snap.displayTitle}
-        autoGenerate={snap.autoGenerate}
+      <StandaloneRecapDock
+        sessionId={targetSessionId}
+        activityKey={isPeeking ? '' : snap.activeActivityKey}
+        isPeeking={isPeeking}
+        peekTitle={snap.peekDisplayTitle}
         ctx={ctx}
         apiFetch={apiFetch}
         t={t}
         getLang={getLang}
+        autoRecap={autoRecap}
+        autoRecapIdleMinutes={autoRecapIdleMinutes}
       />
     )
   }
@@ -1709,10 +1535,10 @@ export function applyRecapClient(ctx, options = {}) {
     slots.register(
       {
         name: 'conversation.session.header.utilities',
-        id: 'session-recap-header-status',
+        id: 'session-recap-session-tracker',
         order: -10,
       },
-      HeaderRecapPill,
+      SessionContextTracker,
     ),
   )
 
