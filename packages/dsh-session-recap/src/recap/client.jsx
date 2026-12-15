@@ -158,7 +158,12 @@ function setActiveSessionContext(sessionId, activityKey) {
 
 function clearActiveSessionContext(sessionId) {
   if (!sessionId || storeState.activeSessionId !== sessionId) return
-  updateStore({ activeSessionId: '', activeActivityKey: '' })
+  updateStore({
+    activeSessionId: '',
+    activeActivityKey: '',
+    peekSessionId: '',
+    peekDisplayTitle: '',
+  })
 }
 
 function ensureNativeSessionPanelVisible(sessionId) {
