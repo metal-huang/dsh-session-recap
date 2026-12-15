@@ -14,6 +14,7 @@ import {
   getLineage,
   isOrdinaryFork,
   listSessionSummaries,
+  readAuthoritativeTitle,
   readSessionLog,
 } from '../shared/lineage.mjs'
 import {
@@ -421,6 +422,37 @@ function createRecapHandler(ctx, config, store, inflight) {
 }
 
 /**
+ * 解析分叉会话的已知父会话摘要（仅查头或持久化血缘，不触发全量扫描）。
+ */
+async function resolveKnownParentRef(ctx, store, sessionId, snap) {
+  const parentId = snap?.header?.parentSession ?? store?.get?.('lineage', sessionId)?.parentId
+  if (!parentId) return null
+  const info = await readAuthoritativeTitle(ctx, parentId)
+  return { id: parentId, title: info?.title ?? '' }
+}
+
+async function pickRecapParent({ ctx, store, sessionId, snap, saved, isFork }) {
+  if (saved?.meta?.parent) return saved.meta.parent
+  if (!isFork) return null
+  return resolveKnownParentRef(ctx, store, sessionId, snap)
+}
+
+/**
+ * 构建单个会话的回顾查询载荷（无回顾时同样返回最新轮次与已知父会话）。
+ */
+async function buildRecapGetPayload(ctx, store, sessionId) {
+  const saved = store.get('recaps', sessionId)
+  const snap = await readSessionLog(ctx, sessionId)
+  const events = Array.isArray(snap?.events) ? snap.events : []
+  const freshness = computeFreshness(saved, events.length)
+  const isFork = Boolean(snap && isOrdinaryFork(snap.header, snap.inheritedEventCount))
+  const turns = countUserTurns(events, snap?.inheritedEventCount ?? 0)
+  const parent = await pickRecapParent({ ctx, store, sessionId, snap, saved, isFork })
+  const base = { ok: true, exists: Boolean(saved), isFork, parent, ...turns, ...freshness }
+  return saved ? { ...base, markdown: saved.markdown, meta: saved.meta } : base
+}
+
+/**
  * 构建 POST /api/session-recap/recap/get 处理器。
  */
 function createRecapGetHandler(ctx, store) {
@@ -429,28 +461,7 @@ function createRecapGetHandler(ctx, store) {
     if (parsed.error) return parsed.error
 
     await store.ready
-    const saved = store.get('recaps', parsed.sessionId)
-    const snap = await readSessionLog(ctx, parsed.sessionId)
-    const events = Array.isArray(snap?.events) ? snap.events : []
-    const freshness = computeFreshness(saved, events.length)
-    const isFork = Boolean(snap && isOrdinaryFork(snap.header, snap.inheritedEventCount))
-    const turns = countUserTurns(events, snap?.inheritedEventCount ?? 0)
-
-    if (saved) {
-      return jsonResponse(
-        {
-          ok: true,
-          exists: true,
-          isFork,
-          ...turns,
-          markdown: saved.markdown,
-          meta: saved.meta,
-          ...freshness,
-        },
-        200,
-      )
-    }
-    return jsonResponse({ ok: true, exists: false, isFork, ...turns, ...freshness }, 200)
+    return jsonResponse(await buildRecapGetPayload(ctx, store, parsed.sessionId), 200)
   }
 }
 

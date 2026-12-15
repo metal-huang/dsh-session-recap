@@ -51,6 +51,100 @@ test('the artifact exports the plugin surface the loader calls', () => {
   assert.ok(artifact.includes('apply'), 'the Client half must export apply')
 })
 
+function loadClientModule(code) {
+  let loaded = null
+  const mockWindow = {
+    __ModuleLoader__: {
+      load(entry) {
+        loaded = entry
+      },
+    },
+  }
+  const exec = new Function('window', 'globalThis', code)
+  exec(mockWindow, globalThis)
+  assert.equal(loaded?.id, ID)
+  const reactStub = {
+    useState: (v) => [v, () => {}],
+    useEffect: () => {},
+    useCallback: (fn) => fn,
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, snap) => snap(),
+    createElement: () => null,
+    Fragment: Symbol('Fragment'),
+  }
+  return loaded.factory((spec) => {
+    if (spec === 'react') return reactStub
+    if (spec === 'react/jsx-runtime') {
+      return { jsx: () => null, jsxs: () => null, Fragment: reactStub.Fragment }
+    }
+    throw new Error(`unexpected require: ${spec}`)
+  })
+}
+
+test('the artifact registers native SessionPanel slots alongside DSH 0.2 fallback slots', async () => {
+  const mod = loadClientModule(artifact)
+  const prevTransport = globalThis.__DSH_TRANSPORT__
+  const cleanups = []
+  globalThis.__DSH_TRANSPORT__ = {
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({ ok: true, features: { fork: false, recap: true }, autoRecap: false }),
+    }),
+  }
+
+  try {
+    const injected = new Map()
+    const registered = []
+    const ctx = {
+      effect(fn) {
+        const dispose = fn?.()
+        if (typeof dispose === 'function') cleanups.push(dispose)
+      },
+      slots: {
+        inject(name, cb) {
+          injected.set(name, cb)
+        },
+        register(meta, component) {
+          registered.push({ meta, component })
+          return () => {}
+        },
+      },
+    }
+    mod.apply(ctx)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    for (const slotName of [
+      'conversation.session.panel.section',
+      'conversation.session.panel.section.actions',
+      'conversation.session.header.utilities',
+      'conversation.input.right',
+      'sidebar.workspaces.session.menu.item',
+      'shell.overlay',
+    ]) {
+      assert.ok(injected.has(slotName), `missing slot injection: ${slotName}`)
+      const dispose = injected.get(slotName)()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+    }
+
+    const panelSection = registered.find(
+      (r) => r.meta.name === 'conversation.session.panel.section',
+    )
+    assert.equal(panelSection?.meta.id, 'session-recap')
+    assert.equal(panelSection?.meta.order, 300)
+    assert.equal(typeof panelSection?.meta.label, 'function')
+    assert.ok(panelSection.meta.label().length > 0)
+
+    const panelActions = registered.find(
+      (r) => r.meta.name === 'conversation.session.panel.section.actions',
+    )
+    assert.equal(panelActions?.meta.key, 'session-recap')
+  } finally {
+    for (const dispose of cleanups) dispose()
+    if (prevTransport === undefined) delete globalThis.__DSH_TRANSPORT__
+    else globalThis.__DSH_TRANSPORT__ = prevTransport
+  }
+})
+
 test('the artifact is not tracked by git', () => {
   let tracked = true
   try {

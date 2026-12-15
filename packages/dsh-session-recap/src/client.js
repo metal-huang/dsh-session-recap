@@ -38,6 +38,9 @@ const DICTS = {
     'recap.pillExpandTitle': '展开右上角非模态回顾卡片',
     'recap.pillCollapseTitle': '收起回顾卡片',
     'recap.statusUnsaved': '尚未生成回顾',
+    'recap.panelExpand': '展开',
+    'recap.panelCollapse': '收起',
+    'recap.panelGenerate': '生成会话回顾',
     'recap.untitled': '未命名会话',
     'recap.branchFamily': '分支关系',
     'recap.parentSession': '父会话',
@@ -86,6 +89,9 @@ const DICTS = {
     'recap.pillExpandTitle': 'Expand floating session recap card',
     'recap.pillCollapseTitle': 'Collapse session recap card',
     'recap.statusUnsaved': 'Not recapped yet',
+    'recap.panelExpand': 'Expand',
+    'recap.panelCollapse': 'Collapse',
+    'recap.panelGenerate': 'Generate recap',
     'recap.untitled': 'Untitled session',
     'recap.branchFamily': 'Branch family',
     'recap.parentSession': 'Parent session',
@@ -634,6 +640,151 @@ const SHARED_STYLES = `
   border-color: var(--dsw-alias-border-l1, transparent);
   color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, GrayText));
   opacity: 0.85;
+}
+
+/* Native DSH 0.3.0+ SessionPanel embedded section (sits below Environment / PRs / Subagents) */
+[data-dsh-recap-panel] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+[data-dsh-recap-panel] * {
+  box-sizing: border-box;
+}
+.dsh-recap-panel-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, GrayText));
+  white-space: nowrap;
+}
+.dsh-recap-panel-count[data-stale="true"] {
+  color: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4176e6);
+}
+[data-dsh-recap-panel] [data-session-panel-row="fold"] {
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, GrayText));
+  font: var(--dsw-font-xxs-12, 12px/16px inherit);
+  font-variant-numeric: tabular-nums;
+}
+[data-dsh-recap-panel] [data-session-panel-row="fold"]:hover,
+[data-dsh-recap-panel] [data-session-panel-row="fold"]:has(> button:focus-visible) {
+  color: var(--dsw-alias-label-secondary, CanvasText);
+}
+[data-dsh-recap-panel] [data-session-panel-row="fold"] [data-row-part="icon"] svg {
+  width: 14px;
+  height: 14px;
+}
+[data-dsh-recap-panel] .dsh-recap-panel-detail[data-stale="true"] {
+  color: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4176e6);
+}
+.dsh-recap-panel-loading {
+  padding: 4px 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, GrayText));
+}
+.dsh-recap-panel-lineage {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 2px 6px 3px;
+}
+.dsh-recap-panel-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 0 0;
+}
+.dsh-recap-panel-expanded .dsh-recap-md {
+  padding: 2px 6px 0;
+  font-size: 12px;
+  line-height: 1.48;
+}
+.dsh-recap-panel-expanded .dsh-recap-md h3 {
+  margin: 6px 0 2px;
+  font-size: 11px;
+}
+.dsh-recap-panel-expanded .dsh-recap-md h3:first-child {
+  margin-top: 0;
+}
+.dsh-recap-panel-expanded .dsh-recap-md ul,
+.dsh-recap-panel-expanded .dsh-recap-md ol {
+  padding-left: 14px;
+}
+.dsh-recap-panel-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 2px 6px 0;
+  padding-top: 5px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1, color-mix(in srgb, currentColor 10%, transparent));
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, GrayText));
+}
+.dsh-recap-panel-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.dsh-recap-panel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--dsw-radius-xs, 5px);
+  border: 1px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 14%, transparent));
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, GrayText);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dsh-recap-panel-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 8%, transparent));
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+.dsh-recap-panel-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.dsh-recap-panel-btn-primary {
+  border-color: transparent;
+  background: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4176e6);
+  color: var(--dsw-alias-label-on-color, #ffffff);
+  font-weight: 500;
+}
+.dsh-recap-panel-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4176e6);
+  color: var(--dsw-alias-label-on-color, #ffffff);
+}
+.dsh-recap-panel-btn-primary:disabled {
+  filter: none;
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 7%, transparent));
+  color: var(--dsw-alias-label-tertiary, GrayText);
+  opacity: 0.75;
+}
+.dsh-recap-panel-error {
+  margin: 0 6px;
+  padding: 4px 6px;
+  border-radius: var(--dsw-radius-xs, 5px);
+  background: color-mix(in srgb, var(--dsw-alias-status-danger, #dc2626) 10%, transparent);
+  color: var(--dsw-alias-label-primary, CanvasText);
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
 }
 
 /* Sidebar fork tree visibility */

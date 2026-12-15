@@ -695,12 +695,17 @@ test('persists recaps and inferred seeded-fork lineage across plugin restarts', 
 test('handles empty sessions, missing model routes, and unsaved recap/get cleanly', async () => {
   const empty = makeSession('s-empty', { events: [] })
   const filled = makeSession('s-nomodel', { events: [userMsg(0, '没有配置模型')] })
+  const parentRef = makeSession('p-ref', { title: '原始主会话' })
   const seededFork = makeSession('s-seeded-fork', {
     isSeeded: true,
+    parentSession: 'p-ref',
     inheritedEventCount: 1,
     events: [userMsg(0, '继承')],
   })
-  const ctx = createMockCtx({ sessions: [empty, filled, seededFork], defaultModel: null })
+  const ctx = createMockCtx({
+    sessions: [empty, filled, parentRef, seededFork],
+    defaultModel: null,
+  })
 
   apply(ctx, {})
 
@@ -716,6 +721,7 @@ test('handles empty sessions, missing model routes, and unsaved recap/get cleanl
   assert.equal(unsaved.data.ok, true)
   assert.equal(unsaved.data.exists, false)
   assert.equal(unsaved.data.isFork, false)
+  assert.equal(unsaved.data.totalTurns, 1)
   assert.equal(unsaved.data.newEventCount, 1)
   assert.equal(unsaved.data.stale, true)
 
@@ -725,6 +731,7 @@ test('handles empty sessions, missing model routes, and unsaved recap/get cleanl
   assert.equal(forkUnsaved.data.ok, true)
   assert.equal(forkUnsaved.data.exists, false)
   assert.equal(forkUnsaved.data.isFork, true)
+  assert.deepEqual(forkUnsaved.data.parent, { id: 'p-ref', title: '原始主会话' })
 })
 
 /** Create a session/title event fixture. */
