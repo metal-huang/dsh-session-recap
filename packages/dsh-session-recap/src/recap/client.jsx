@@ -166,22 +166,48 @@ function clearActiveSessionContext(sessionId) {
   })
 }
 
-function ensureNativeSessionPanelVisible(sessionId) {
-  if (typeof document === 'undefined' || !sessionId) return
+function findNativePanelToggles(sessionId) {
+  if (typeof document === 'undefined' || !sessionId) {
+    return { panelToggle: null, sectionToggle: null }
+  }
   try {
-    const toggle =
+    const panelToggle =
       document.getElementById(`dsh-session-panel-toggle-${sessionId}`) ??
       document.querySelector(`[aria-controls="dsh-session-panel-${sessionId}"]`)
-    if (toggle?.getAttribute('aria-expanded') === 'false' && typeof toggle.click === 'function') {
-      toggle.click()
-    }
     const sectionToggle = document.querySelector(
       `#dsh-session-panel-${sessionId} [data-session-panel-section="session-recap"][data-section-collapsed] button[aria-expanded="false"]`,
     )
+    return { panelToggle, sectionToggle }
+  } catch {
+    return { panelToggle: null, sectionToggle: null }
+  }
+}
+
+function isNativeSessionPanelHidden(sessionId) {
+  const { panelToggle, sectionToggle } = findNativePanelToggles(sessionId)
+  return panelToggle?.getAttribute('aria-expanded') === 'false' || Boolean(sectionToggle)
+}
+
+function ensureNativeSessionPanelVisible(sessionId) {
+  const { panelToggle, sectionToggle } = findNativePanelToggles(sessionId)
+  try {
+    if (
+      panelToggle?.getAttribute('aria-expanded') === 'false' &&
+      typeof panelToggle.click === 'function'
+    ) {
+      panelToggle.click()
+    }
     if (sectionToggle && typeof sectionToggle.click === 'function') {
       sectionToggle.click()
     }
   } catch {}
+}
+
+function consumePanelGenerateReq(sessionId) {
+  if (!sessionId || !storeState.panelGenerateReq[sessionId]) return
+  const next = { ...storeState.panelGenerateReq }
+  delete next[sessionId]
+  updateStore({ panelGenerateReq: next })
 }
 
 function expandRecapInPlace(sessionId, requestGenerate = false) {
@@ -194,6 +220,10 @@ function expandRecapInPlace(sessionId, requestGenerate = false) {
     standaloneFolded: false,
     readyDots: nextDots,
   }
+  if (storeState.peekSessionId && storeState.peekSessionId !== sessionId) {
+    patch.peekSessionId = ''
+    patch.peekDisplayTitle = ''
+  }
   if (requestGenerate) {
     patch.panelGenerateReq = {
       ...storeState.panelGenerateReq,
@@ -203,11 +233,14 @@ function expandRecapInPlace(sessionId, requestGenerate = false) {
   updateStore(patch)
 }
 
-function toggleActiveRecap(sessionId) {
+export function toggleActiveRecap(sessionId) {
   if (!sessionId) return
+  const isPeekingOther = Boolean(storeState.peekSessionId && storeState.peekSessionId !== sessionId)
   const isExpanded = Boolean(storeState.panelExpanded[sessionId])
-  const isSectionFolded = !storeState.panelHosted && storeState.standaloneFolded === true
-  if (isExpanded && !isSectionFolded && storeState.summaries[sessionId]?.exists) {
+  const isHiddenInHost = storeState.panelHosted
+    ? isNativeSessionPanelHidden(sessionId)
+    : storeState.standaloneFolded === true
+  if (!isPeekingOther && isExpanded && !isHiddenInHost && storeState.summaries[sessionId]?.exists) {
     setPanelExpanded(sessionId, false)
     return
   }
@@ -257,6 +290,11 @@ export function closeRecap() {
   if (target && storeState.panelExpanded[target]) {
     patch.panelExpanded = { ...storeState.panelExpanded, [target]: false }
   }
+  if (target && storeState.panelGenerateReq[target]) {
+    const nextGenReq = { ...storeState.panelGenerateReq }
+    delete nextGenReq[target]
+    patch.panelGenerateReq = nextGenReq
+  }
   if (Object.keys(patch).length > 0) updateStore(patch)
 }
 
@@ -294,8 +332,21 @@ function readIdleMs(autoRecapIdleMinutes) {
   return Math.max(MIN_IDLE_MS, safeMinutes * 60_000)
 }
 
-function extractErrorMessage(res, fallback) {
+const ERROR_CODE_KEYS = {
+  empty_session: 'recap.errEmptySession',
+  no_model: 'recap.errNoModel',
+  empty_response: 'recap.errEmptyResponse',
+  busy: 'recap.errBusy',
+}
+
+export function extractErrorMessage(res, t) {
+  const fallback = typeof t === 'function' ? t('recap.failed') : String(t ?? '')
   if (!res) return fallback
+  const codeKey = typeof res.code === 'string' ? ERROR_CODE_KEYS[res.code] : undefined
+  if (codeKey && typeof t === 'function') {
+    const localized = t(codeKey)
+    if (localized && localized !== codeKey) return localized
+  }
   if (typeof res.error === 'string' && res.error) return res.error
   if (typeof res.error?.message === 'string' && res.error.message) return res.error.message
   return fallback
@@ -451,7 +502,7 @@ function processMarkdownLine(raw, state) {
   const line = raw.replace(/\s+$/, '')
   if (handleCodeFence(raw, line, state)) return
 
-  const heading = /^(#{1,4})\s+(.*)$/.exec(line)
+  const heading = /^(#{1,6})\s+(.*)$/.exec(line)
   if (heading) {
     state.flushPara()
     state.flushList()
@@ -661,7 +712,7 @@ function computeDockGeometry() {
   return { top, right, maxHeight, fitsDocked }
 }
 
-function useRightMarginDockGeometry() {
+function useRightMarginDockGeometry(sessionId) {
   const [geo, setGeo] = useState(computeDockGeometry)
 
   useEffect(() => {
@@ -696,12 +747,12 @@ function useRightMarginDockGeometry() {
       globalThis.removeEventListener?.('resize', sync)
       ro?.disconnect()
     }
-  }, [])
+  }, [sessionId])
 
   return geo
 }
 
-function useStandaloneGutterReserve(active) {
+function useStandaloneGutterReserve(active, sessionId) {
   useEffect(() => {
     if (!active || typeof document === 'undefined') return undefined
     const content = document.querySelector(
@@ -714,7 +765,7 @@ function useStandaloneGutterReserve(active) {
       if (prev) content.style.setProperty('--dsh-chat-end-reserve', prev)
       else content.style.removeProperty('--dsh-chat-end-reserve')
     }
-  }, [active])
+  }, [active, sessionId])
 }
 
 // ── Live data hydration, idle auto-recap & copy feedback ────────────────────
@@ -741,12 +792,20 @@ function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes, 
         signal,
       )
       const newCount = typeof current?.newEventCount === 'number' ? current.newEventCount : 0
-      if (disposed || signal.aborted || !current?.ok || newCount <= 0) return
+      if (
+        disposed ||
+        signal.aborted ||
+        !current?.ok ||
+        newCount <= 0 ||
+        current.hasContent === false
+      ) {
+        return
+      }
       if (isRecapActivelyViewing(sessionId)) return
       const generated = await postJson(
         apiFetch,
         '/api/session-recap/recap',
-        { sessionId, refresh: true, language: getLang() },
+        { sessionId, refresh: true, uiLanguage: getLang() },
         signal,
       )
       if (!disposed && !signal.aborted && generated?.ok) {
@@ -788,12 +847,14 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   const controllerRef = useRef(null)
   const probeControllerRef = useRef(null)
   const generatingRef = useRef(false)
+  const errorCodeRef = useRef('')
   const reqSeqRef = useRef(0)
   const mountedKeyRef = useRef('')
 
   const applySuccess = useCallback(
     (res, clearDot = true) => {
       const nextNew = typeof res.newEventCount === 'number' ? res.newEventCount : 0
+      errorCodeRef.current = ''
       setMarkdown(res.markdown ?? '')
       setMeta(res.meta ?? null)
       setNewEventCount(nextNew)
@@ -823,6 +884,10 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       }
       recordRecapResponse(sessionId, saved, false)
       setNewEventCount(typeof saved.newEventCount === 'number' ? saved.newEventCount : 0)
+      if (errorCodeRef.current === 'empty_session' && saved.hasContent) {
+        errorCodeRef.current = ''
+        setError('')
+      }
     },
     [sessionId, applySuccess],
   )
@@ -834,7 +899,8 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
         setMeta((prev) => prev || res.saved.meta || null)
       }
       if (typeof res?.newEventCount === 'number') setNewEventCount(res.newEventCount)
-      setError(extractErrorMessage(res, t('recap.failed')))
+      errorCodeRef.current = typeof res?.code === 'string' ? res.code : ''
+      setError(extractErrorMessage(res, t))
     },
     [t],
   )
@@ -847,6 +913,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       controllerRef.current = controller
       const seq = ++reqSeqRef.current
       generatingRef.current = true
+      errorCodeRef.current = ''
       setLoading(true)
       setIsRegenerating(hasExisting)
       setGenerating(sessionId, true)
@@ -855,7 +922,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       const res = await postJson(
         apiFetch,
         '/api/session-recap/recap',
-        { sessionId, refresh: hasExisting, language: getLang() },
+        { sessionId, refresh: hasExisting, uiLanguage: getLang() },
         controller.signal,
       )
       setGenerating(sessionId, false)
@@ -874,6 +941,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
     controllerRef.current?.abort()
     probeControllerRef.current?.abort()
     generatingRef.current = false
+    errorCodeRef.current = ''
     const controller = new AbortController()
     controllerRef.current = controller
     const seq = ++reqSeqRef.current
@@ -962,18 +1030,61 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   }
 }
 
+export async function copyTextToClipboard(text) {
+  if (!text) return false
+  try {
+    if (typeof globalThis.navigator?.clipboard?.writeText === 'function') {
+      await globalThis.navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {}
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '-9999px'
+  textarea.style.opacity = '0'
+  const activeEl = document.activeElement
+  document.body?.appendChild(textarea)
+  try {
+    textarea.focus({ preventScroll: true })
+    textarea.select()
+    return Boolean(document.execCommand('copy'))
+  } catch {
+    return false
+  } finally {
+    textarea.remove()
+    if (activeEl && typeof activeEl.focus === 'function') {
+      try {
+        activeEl.focus({ preventScroll: true })
+      } catch {}
+    }
+  }
+}
+
 function useCopyFeedback(text) {
   const [copied, setCopied] = useState(false)
   const timerRef = useRef(null)
+  const mountedRef = useRef(true)
 
-  useEffect(() => () => clearTimeout(timerRef.current), [])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimeout(timerRef.current)
+    }
+  }, [])
 
   const copy = useCallback(() => {
     if (!text) return
-    void globalThis.navigator?.clipboard?.writeText?.(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok || !mountedRef.current) return
       setCopied(true)
       clearTimeout(timerRef.current)
-      timerRef.current = setTimeout(() => setCopied(false), 1500)
+      timerRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopied(false)
+      }, 1500)
     })
   }, [text])
 
@@ -1086,7 +1197,7 @@ function PanelExpandedContent({ data, ctx, t, getLang, onGenerate, onCollapse })
         </div>
       )}
       <div className="dsh-recap-panel-bar" data-dsh-recap-statusbar="">
-        <span>{modelLabel ? `${freshness} · ${modelLabel}` : freshness}</span>
+        <span>{[freshness, modelLabel].filter(Boolean).join(' · ')}</span>
         <div className="dsh-recap-panel-btns">
           <button
             type="button"
@@ -1215,8 +1326,7 @@ function SessionPanelRecapBody({
   const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
   const panelRef = useRef(null)
   const data = useRecapCardData(sessionId, { activityKey, apiFetch, getLang, t })
-  const { applyExternal } = data
-  const lastGenReqRef = useRef(0)
+  const { applyExternal, loading, markdown, regenerate } = data
   const expanded = Boolean(sessionId && snap.panelExpanded[sessionId])
 
   const handleAutoGenerated = useCallback(
@@ -1236,12 +1346,12 @@ function SessionPanelRecapBody({
 
   const genReq = snap.panelGenerateReq[sessionId] ?? 0
   useEffect(() => {
-    if (genReq === lastGenReqRef.current || data.loading) return
-    lastGenReqRef.current = genReq
-    if (!data.markdown) {
-      void data.regenerate(false)
+    if (!genReq || loading) return
+    consumePanelGenerateReq(sessionId)
+    if (!markdown) {
+      void regenerate(false)
     }
-  }, [genReq, data])
+  }, [genReq, loading, markdown, regenerate, sessionId])
 
   useEffect(() => {
     if (!expanded || !sessionId) return undefined
@@ -1333,14 +1443,14 @@ function StandaloneRecapDock({
 }) {
   const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
   const dockRef = useRef(null)
-  const geo = useRightMarginDockGeometry()
+  const geo = useRightMarginDockGeometry(sessionId)
   const isExpanded = Boolean(snap.panelExpanded[sessionId])
   const sectionFolded =
     !isPeeking &&
     !isExpanded &&
     (snap.standaloneFolded !== null ? snap.standaloneFolded : !geo.fitsDocked)
 
-  useStandaloneGutterReserve(!snap.panelHosted && geo.fitsDocked && !sectionFolded)
+  useStandaloneGutterReserve(!snap.panelHosted && geo.fitsDocked && !sectionFolded, sessionId)
 
   useEffect(() => {
     if (!isPeeking || isExpanded) return undefined
@@ -1505,7 +1615,11 @@ export function applyRecapClient(ctx, options = {}) {
   function RecapButton({ sessionId }) {
     const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
     const hasDot = Boolean(sessionId && snap.readyDots[sessionId])
-    const active = Boolean(sessionId && snap.panelExpanded[sessionId])
+    const active = Boolean(
+      sessionId &&
+      snap.panelExpanded[sessionId] &&
+      (!snap.peekSessionId || snap.peekSessionId === sessionId),
+    )
     const label = hasDot ? t('recap.buttonReadyTitle') : t('recap.buttonTitle')
 
     return (

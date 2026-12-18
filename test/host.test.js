@@ -1070,3 +1070,102 @@ test('does not persist wrong ancestor on session/created when a closer candidate
   assert.equal(afterRecovery.data.byId['child-p1'].parentId, 'mid-p1')
   assert.equal(afterRecovery.data.byId['mid-p1'].parentId, 'root-p1')
 })
+
+test('honors config.language and auto-detects session language using uiLanguage only as fallback', async () => {
+  const zhSession = makeSession('s-zh', {
+    events: [userMsg(0, '排查登录页回调异常'), assistantMsg(1, '已定位鉴权缓存问题')],
+  })
+  const enSession = makeSession('s-en', {
+    events: [userMsg(0, 'Fix OAuth retry backoff'), assistantMsg(1, 'Added exponential jitter')],
+  })
+  const numSession = makeSession('s-num', {
+    events: [userMsg(0, '404 / 502'), assistantMsg(1, '200')],
+  })
+
+  const cfgEnCtx = createMockCtx({
+    sessions: [zhSession],
+    llm: () => "## What it's doing\nAuth fix",
+  })
+  apply(cfgEnCtx, { language: 'en' })
+  const cfgEnRes = await postJson(cfgEnCtx, '/api/session-recap/recap', {
+    sessionId: 's-zh',
+    uiLanguage: 'zh',
+  })
+  assert.equal(cfgEnRes.data.ok, true)
+  const cfgEnPrompt = cfgEnCtx.llmCalls[0].messages[0].content[0].text
+  assert.match(cfgEnPrompt, /## What it's doing/)
+
+  const explicitZhRes = await postJson(cfgEnCtx, '/api/session-recap/recap', {
+    sessionId: 's-zh',
+    refresh: true,
+    language: 'zh',
+    uiLanguage: 'en',
+  })
+  assert.equal(explicitZhRes.data.ok, true)
+  const explicitZhPrompt = cfgEnCtx.llmCalls[1].messages[0].content[0].text
+  assert.match(explicitZhPrompt, /## 在做什么/)
+
+  const autoCtx = createMockCtx({
+    sessions: [enSession, numSession],
+    llm: () => '## Recap\nDone',
+  })
+  apply(autoCtx, { language: 'auto' })
+
+  await postJson(autoCtx, '/api/session-recap/recap', {
+    sessionId: 's-en',
+    uiLanguage: 'zh',
+  })
+  assert.match(autoCtx.llmCalls[0].messages[0].content[0].text, /## What it's doing/)
+
+  await postJson(autoCtx, '/api/session-recap/recap', {
+    sessionId: 's-num',
+    uiLanguage: 'zh',
+  })
+  assert.match(autoCtx.llmCalls[1].messages[0].content[0].text, /## 在做什么/)
+
+  await postJson(autoCtx, '/api/session-recap/recap', {
+    sessionId: 's-num',
+    refresh: true,
+    uiLanguage: 'en',
+  })
+  assert.match(autoCtx.llmCalls[2].messages[0].content[0].text, /## What it's doing/)
+})
+
+test('rejects metadata-only sessions as empty_session without calling LLM and exposes hasContent', async () => {
+  const metaOnly = makeSession('s-meta-only', {
+    events: [
+      titleEvent(0, '新建会话', 100),
+      { seq: 1, time: 101, type: 'turn/start', data: {} },
+      userMsg(2, '   '),
+    ],
+  })
+  const ctx = createMockCtx({
+    sessions: [metaOnly],
+    llm: () => '## 在做什么\n完成排查',
+  })
+  apply(ctx, {})
+
+  const beforeGet = await postJson(ctx, '/api/session-recap/recap/get', {
+    sessionId: 's-meta-only',
+  })
+  assert.equal(beforeGet.status, 200)
+  assert.equal(beforeGet.data.ok, true)
+  assert.equal(beforeGet.data.exists, false)
+  assert.equal(beforeGet.data.hasContent, false)
+
+  const emptyRecap = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-meta-only' })
+  assert.equal(emptyRecap.status, 200)
+  assert.equal(emptyRecap.data.ok, false)
+  assert.equal(emptyRecap.data.code, 'empty_session')
+  assert.equal(ctx.llmCalls.length, 0)
+
+  metaOnly.events.push(userMsg(3, '现在补充一条有效对话'))
+  const afterGet = await postJson(ctx, '/api/session-recap/recap/get', {
+    sessionId: 's-meta-only',
+  })
+  assert.equal(afterGet.data.hasContent, true)
+
+  const okRecap = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-meta-only' })
+  assert.equal(okRecap.data.ok, true)
+  assert.equal(ctx.llmCalls.length, 1)
+})

@@ -46,7 +46,7 @@
   ],
   "scripts": {
     "build": "node build.mjs",
-    "prepare": "node build.mjs"
+    "prepublishOnly": "node build.mjs"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",

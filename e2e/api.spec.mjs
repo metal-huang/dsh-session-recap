@@ -82,7 +82,10 @@ export default async function ({ instance, h, expect }) {
     { headers },
   )
   expect(getRes.status === 200, `recap/get 应返回 200，实际 ${getRes.status}`)
-  expect(getRes.json?.ok === true && getRes.json?.exists === false, '未保存会话应返回 exists=false')
+  expect(
+    getRes.json?.ok === true && getRes.json?.exists === false && getRes.json?.hasContent === false,
+    '未保存空会话应返回 exists=false 且 hasContent=false',
+  )
 
   const badBody = await h.post('/api/session-recap/recap', {}, { headers })
   expect(badBody.status === 400, `缺 sessionId 应返回 400，实际 ${badBody.status}`)

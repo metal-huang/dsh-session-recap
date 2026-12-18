@@ -8,7 +8,7 @@
  * - POST /api/session-recap/fork-tree   读取分叉树与平铺血缘索引 byId
  */
 
-import { foldEvents, isUserMessage, splitInheritedAndOwn } from '../shared/extract.mjs'
+import { extractText, foldEvents, isUserMessage, splitInheritedAndOwn } from '../shared/extract.mjs'
 import {
   buildForkTree,
   getLineage,
@@ -31,19 +31,66 @@ const RECAP_TIMEOUT_MS = 90_000
 const INHERITED_BUDGET_RATIO = 0.35
 
 /**
- * 解析回顾输出语言。
- * @param {unknown} requested 请求体指定语言
- * @param {unknown} configured 插件配置语言
- * @param {string} sample 用于自动检测的文本摘录
+ * 归一化显式指定的回顾语言（仅接受 'zh' 或 'en'）。
+ * @param {unknown} value
+ * @returns {'zh' | 'en' | undefined}
+ */
+function normalizeExplicitLang(value) {
+  return value === 'zh' || value === 'en' ? value : undefined
+}
+
+/**
+ * 剥离摘录中的角色/工具/省略结构标记，避免英文标签干扰正文语种检测。
+ * @param {string} sample
+ * @returns {string}
+ */
+function stripTranscriptFraming(sample) {
+  return String(sample ?? '')
+    .replace(/^\[(?:User|Assistant|Tool)\]\s*/gm, '')
+    .replace(/^\[… omitted \d+ earlier events …\]$/gm, '')
+    .replace(/\[tool:\s*[^\]]*\]\s*/g, '')
+}
+
+/**
+ * 按会话正文内容自动检测语种，无 CJK 且无拉丁字母时回退界面语言。
+ * @param {string} sample
+ * @param {unknown} uiLanguage
  * @returns {'zh' | 'en'}
  */
-function resolveLanguage(requested, configured, sample) {
-  if (requested === 'zh' || requested === 'en') return requested
-  if (configured === 'zh' || configured === 'en') return configured
-  const cjk = (sample.match(/[\u4e00-\u9fff]/g) ?? []).length
-  const latin = (sample.match(/[A-Za-z]/g) ?? []).length
-  if (cjk === 0 && latin > 0) return 'en'
-  return 'zh'
+function detectSampleLanguage(sample, uiLanguage) {
+  const body = stripTranscriptFraming(sample)
+  if (/[\u4e00-\u9fff]/.test(body)) return 'zh'
+  if (/[A-Za-z]/.test(body)) return 'en'
+  return uiLanguage === 'en' ? 'en' : 'zh'
+}
+
+/**
+ * 解析回顾输出语言：显式请求参数 > 插件配置 language > 正文自动检测 > 界面语言兜底。
+ * @param {unknown} requested 请求体显式指定语言
+ * @param {unknown} configured 插件配置语言
+ * @param {string} sample 用于自动检测的文本摘录
+ * @param {unknown} [uiLanguage] 客户端界面语言（仅作 auto 无法判别时的兜底）
+ * @returns {'zh' | 'en'}
+ */
+function resolveLanguage(requested, configured, sample, uiLanguage) {
+  return (
+    normalizeExplicitLang(requested) ??
+    normalizeExplicitLang(configured) ??
+    detectSampleLanguage(sample, uiLanguage)
+  )
+}
+
+/**
+ * 判断事件列表是否包含至少一条可抽取的有效正文（排除仅含标题/轮次元事件的空会话）。
+ * @param {any[]} events
+ * @returns {boolean}
+ */
+function hasTranscriptContent(events) {
+  if (!Array.isArray(events)) return false
+  for (const event of events) {
+    if (extractText(event).trim() !== '') return true
+  }
+  return false
 }
 
 /**
@@ -292,20 +339,20 @@ function buildRecapPrompt(events, snap, lineage, opts) {
     lineage.isFork,
     opts.config,
   )
-  const lang = resolveLanguage(opts.language, opts.config.language, data.text)
+  const lang = resolveLanguage(opts.language, opts.config.language, data.text, opts.uiLanguage)
   return lang === 'en' ? formatEnglishPrompt(data, lineage) : formatChinesePrompt(data, lineage)
 }
 
 /**
  * 调用模型生成回顾 Markdown（只读会话，绝不向会话日志追加任何事件）。
  * @param {any} ctx
- * @param {{ sessionId: string, snap: any, config: any, store: any, signal: AbortSignal, language?: string }} opts
+ * @param {{ sessionId: string, snap: any, config: any, store: any, signal: AbortSignal, language?: string, uiLanguage?: string }} opts
  * @returns {Promise<object>}
  */
 async function generateRecap(ctx, opts) {
-  const { sessionId, snap, config, store, signal, language } = opts
+  const { sessionId, snap, config, store, signal, language, uiLanguage } = opts
   const events = Array.isArray(snap?.events) ? snap.events : []
-  if (events.length === 0) {
+  if (!hasTranscriptContent(events)) {
     return { ok: false, code: 'empty_session', error: '会话没有内容' }
   }
 
@@ -322,7 +369,7 @@ async function generateRecap(ctx, opts) {
     return { ok: false, code: 'no_model', error: '没有可用的模型路由' }
   }
 
-  const prompt = buildRecapPrompt(events, snap, lineage, { config, language })
+  const prompt = buildRecapPrompt(events, snap, lineage, { config, language, uiLanguage })
   return runRecapModel(ctx, { sessionId, snap, lineage, route, prompt, config, store, signal })
 }
 
@@ -363,7 +410,18 @@ async function runRecapModel(ctx, params) {
  * @returns {Promise<Response>}
  */
 async function runLockedRecap(ctx, opts) {
-  const { sessionId, snap, saved, freshness, config, store, inflight, request, language } = opts
+  const {
+    sessionId,
+    snap,
+    saved,
+    freshness,
+    config,
+    store,
+    inflight,
+    request,
+    language,
+    uiLanguage,
+  } = opts
   if (inflight.has(sessionId)) {
     const extra = saved ? { saved, ...freshness } : {}
     return jsonResponse(
@@ -375,7 +433,15 @@ async function runLockedRecap(ctx, opts) {
   inflight.add(sessionId)
   try {
     const signal = buildRecapSignal(request.signal)
-    const result = await generateRecap(ctx, { sessionId, snap, config, store, signal, language })
+    const result = await generateRecap(ctx, {
+      sessionId,
+      snap,
+      config,
+      store,
+      signal,
+      language,
+      uiLanguage,
+    })
     if (!result.ok && saved) {
       return jsonResponse({ ...result, saved, ...freshness }, 200)
     }
@@ -417,6 +483,7 @@ function createRecapHandler(ctx, config, store, inflight) {
       inflight,
       request,
       language: body.language,
+      uiLanguage: body.uiLanguage,
     })
   }
 }
@@ -444,11 +511,20 @@ async function buildRecapGetPayload(ctx, store, sessionId) {
   const saved = store.get('recaps', sessionId)
   const snap = await readSessionLog(ctx, sessionId)
   const events = Array.isArray(snap?.events) ? snap.events : []
+  const hasContent = hasTranscriptContent(events)
   const freshness = computeFreshness(saved, events.length)
   const isFork = Boolean(snap && isOrdinaryFork(snap.header, snap.inheritedEventCount))
   const turns = countUserTurns(events, snap?.inheritedEventCount ?? 0)
   const parent = await pickRecapParent({ ctx, store, sessionId, snap, saved, isFork })
-  const base = { ok: true, exists: Boolean(saved), isFork, parent, ...turns, ...freshness }
+  const base = {
+    ok: true,
+    exists: Boolean(saved),
+    hasContent,
+    isFork,
+    parent,
+    ...turns,
+    ...freshness,
+  }
   return saved ? { ...base, markdown: saved.markdown, meta: saved.meta } : base
 }
 

@@ -145,6 +145,12 @@ test('the artifact registers native SessionPanel slots alongside DSH 0.2 fallbac
   }
 })
 
+test('the package uses prepublishOnly instead of prepare so npm pack --json stays pure JSON', () => {
+  const pkg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'))
+  assert.equal(pkg.scripts?.prepare, undefined, 'prepare pollutes npm pack --dry-run --json stdout')
+  assert.equal(pkg.scripts?.prepublishOnly, 'node build.mjs')
+})
+
 test('the artifact is not tracked by git', () => {
   let tracked = true
   try {
