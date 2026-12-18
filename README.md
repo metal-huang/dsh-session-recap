@@ -53,8 +53,11 @@ DSH v4 ordinary forks omit `header.parentSession` on disk. While `dsh-session-re
 
 ## Development
 
+When installing or loading this plugin directly from a local source checkout, run `npm run build` first so `packages/dsh-session-recap/client.js` is generated (the published npm tarball already includes it via `prepublishOnly`).
+
 ```bash
 npm install
+npm run build
 npm run check:full
 npm run e2e:api
 npm run e2e

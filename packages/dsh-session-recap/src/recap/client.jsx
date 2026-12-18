@@ -39,6 +39,7 @@ let storeState = {
   readyDots: {},
   generating: {},
   summaries: {},
+  recapVersions: {},
 }
 
 function emitStore() {
@@ -85,6 +86,13 @@ function setGenerating(sessionId, active) {
   if (active) next[sessionId] = true
   else delete next[sessionId]
   updateStore({ generating: next })
+}
+
+export function notifyRecapUpdated(sessionId) {
+  if (!sessionId) return 0
+  const next = (storeState.recapVersions[sessionId] ?? 0) + 1
+  updateStore({ recapVersions: { ...storeState.recapVersions, [sessionId]: next } })
+  return next
 }
 
 function saveSessionSummary(sessionId, info) {
@@ -166,16 +174,28 @@ function clearActiveSessionContext(sessionId) {
   })
 }
 
+export function escapeCssIdent(value) {
+  const raw = String(value ?? '')
+  if (typeof globalThis.CSS?.escape === 'function') return globalThis.CSS.escape(raw)
+  return raw.replace(/([^\w-])/g, (ch) => {
+    const code = ch.charCodeAt(0)
+    if (code <= 0x1f || code === 0x7f) return `\\${code.toString(16)} `
+    return `\\${ch}`
+  })
+}
+
 function findNativePanelToggles(sessionId) {
   if (typeof document === 'undefined' || !sessionId) {
     return { panelToggle: null, sectionToggle: null }
   }
   try {
+    const panelId = `dsh-session-panel-${sessionId}`
+    const escapedPanelId = escapeCssIdent(panelId)
     const panelToggle =
       document.getElementById(`dsh-session-panel-toggle-${sessionId}`) ??
-      document.querySelector(`[aria-controls="dsh-session-panel-${sessionId}"]`)
+      document.querySelector(`[aria-controls="${escapedPanelId}"]`)
     const sectionToggle = document.querySelector(
-      `#dsh-session-panel-${sessionId} [data-session-panel-section="session-recap"][data-section-collapsed] button[aria-expanded="false"]`,
+      `#${escapedPanelId} [data-session-panel-section="session-recap"][data-section-collapsed] button[aria-expanded="false"]`,
     )
     return { panelToggle, sectionToggle }
   } catch {
@@ -811,6 +831,7 @@ function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes, 
       if (!disposed && !signal.aborted && generated?.ok) {
         recordRecapResponse(sessionId, generated, true)
         markReadyDot(sessionId)
+        notifyRecapUpdated(sessionId)
         onGeneratedRef.current?.(generated)
       }
     }
@@ -837,7 +858,7 @@ function useIdleAutoRecap(sessionId, { apiFetch, getLang, enabled, idleMinutes, 
   }, [enabled, sessionId, apiFetch, getLang, idleMinutes])
 }
 
-function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
+function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey, recapVersion = 0 }) {
   const [markdown, setMarkdown] = useState('')
   const [meta, setMeta] = useState(null)
   const [newEventCount, setNewEventCount] = useState(0)
@@ -850,6 +871,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
   const errorCodeRef = useRef('')
   const reqSeqRef = useRef(0)
   const mountedKeyRef = useRef('')
+  const seenVersionRef = useRef(recapVersion)
 
   const applySuccess = useCallback(
     (res, clearDot = true) => {
@@ -870,9 +892,13 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       if (generatingRef.current) return
       probeControllerRef.current?.abort()
       reqSeqRef.current += 1
+      seenVersionRef.current = Math.max(
+        seenVersionRef.current,
+        storeState.recapVersions[sessionId] ?? 0,
+      )
       applySuccess(res, clearDot)
     },
-    [applySuccess],
+    [sessionId, applySuccess],
   )
 
   const applyProbe = useCallback(
@@ -925,11 +951,15 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
         { sessionId, refresh: hasExisting, uiLanguage: getLang() },
         controller.signal,
       )
-      setGenerating(sessionId, false)
       if (controller.signal.aborted || seq !== reqSeqRef.current) return
+      setGenerating(sessionId, false)
       generatingRef.current = false
-      if (res?.ok) applySuccess(res, true)
-      else applyFailure(res)
+      if (res?.ok) {
+        applySuccess(res, true)
+        seenVersionRef.current = notifyRecapUpdated(sessionId)
+      } else {
+        applyFailure(res)
+      }
       setLoading(false)
       setIsRegenerating(false)
     },
@@ -938,6 +968,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
 
   useEffect(() => {
     mountedKeyRef.current = `${sessionId}:${activityKey ?? ''}`
+    seenVersionRef.current = storeState.recapVersions[sessionId] ?? 0
     controllerRef.current?.abort()
     probeControllerRef.current?.abort()
     generatingRef.current = false
@@ -970,9 +1001,15 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
     })()
 
     return () => {
+      const wasGenerating = generatingRef.current
       generatingRef.current = false
-      setGenerating(sessionId, false)
+      reqSeqRef.current += 1
       controller.abort()
+      if (controllerRef.current && controllerRef.current !== controller) {
+        controllerRef.current.abort()
+      }
+      controllerRef.current = null
+      if (wasGenerating) setGenerating(sessionId, false)
     }
   }, [sessionId, apiFetch, applySuccess])
 
@@ -1003,8 +1040,10 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       applyProbe(saved)
     }
 
+    const versionChanged = recapVersion > seenVersionRef.current
+    if (versionChanged) seenVersionRef.current = recapVersion
     const currentKey = `${sessionId}:${activityKey ?? ''}`
-    if (mountedKeyRef.current !== currentKey) {
+    if (mountedKeyRef.current !== currentKey || versionChanged) {
       mountedKeyRef.current = currentKey
       void silentProbe()
     }
@@ -1016,7 +1055,7 @@ function useRecapCardData(sessionId, { apiFetch, getLang, t, activityKey }) {
       probeControllerRef.current?.abort()
       globalThis.removeEventListener?.('focus', onFocus)
     }
-  }, [sessionId, activityKey, apiFetch, applyProbe])
+  }, [sessionId, activityKey, recapVersion, apiFetch, applyProbe])
 
   return {
     markdown,
@@ -1039,22 +1078,26 @@ export async function copyTextToClipboard(text) {
     }
   } catch {}
   if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.top = '-9999px'
-  textarea.style.opacity = '0'
-  const activeEl = document.activeElement
-  document.body?.appendChild(textarea)
+  let textarea = null
+  let activeEl = null
   try {
+    activeEl = document.activeElement
+    textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.top = '-9999px'
+    textarea.style.opacity = '0'
+    document.body?.appendChild(textarea)
     textarea.focus({ preventScroll: true })
     textarea.select()
     return Boolean(document.execCommand('copy'))
   } catch {
     return false
   } finally {
-    textarea.remove()
+    try {
+      textarea?.remove?.()
+    } catch {}
     if (activeEl && typeof activeEl.focus === 'function') {
       try {
         activeEl.focus({ preventScroll: true })
@@ -1325,7 +1368,8 @@ function SessionPanelRecapBody({
 }) {
   const snap = useSyncExternalStore(recapStore.subscribe, recapStore.getSnapshot)
   const panelRef = useRef(null)
-  const data = useRecapCardData(sessionId, { activityKey, apiFetch, getLang, t })
+  const recapVersion = snap.recapVersions[sessionId] ?? 0
+  const data = useRecapCardData(sessionId, { activityKey, recapVersion, apiFetch, getLang, t })
   const { applyExternal, loading, markdown, regenerate } = data
   const expanded = Boolean(sessionId && snap.panelExpanded[sessionId])
 

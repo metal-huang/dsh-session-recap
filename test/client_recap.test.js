@@ -174,6 +174,17 @@ function findNode(node, predicate) {
   return findNode(node.props?.children, predicate)
 }
 
+async function renderAndFlush(reactStub, Component, props, rounds = 1) {
+  let tree = null
+  for (let i = 0; i < rounds; i += 1) {
+    reactStub.__beginRender()
+    tree = renderTree(Component(props))
+    reactStub.__flushEffects()
+    await new Promise((r) => setImmediate(r))
+  }
+  return tree
+}
+
 function createSlotCtx() {
   const registered = new Map()
   const cleanups = []
@@ -347,6 +358,71 @@ test('copyTextToClipboard prefers clipboard API, falls back to execCommand on re
   await withMockDom({ navigator: {}, document: undefined }, async () => {
     assert.equal(await copyTextToClipboard('no clipboard'), false)
   })
+
+  await withMockDom(
+    {
+      navigator: {},
+      document: {
+        createElement() {
+          throw new Error('DOM write blocked')
+        },
+        execCommand() {
+          return true
+        },
+      },
+    },
+    async () => {
+      assert.equal(await copyTextToClipboard('throwing dom'), false)
+    },
+  )
+})
+
+test('escapeCssIdent escapes selector metacharacters with and without CSS.escape', async () => {
+  const { escapeCssIdent, applyRecapClient, closeRecap, toggleActiveRecap } = loaded.mod
+  const prevCss = Object.getOwnPropertyDescriptor(globalThis, 'CSS')
+  try {
+    Object.defineProperty(globalThis, 'CSS', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    })
+    assert.equal(escapeCssIdent('dsh-session-panel-a:b"c[1]'), 'dsh-session-panel-a\\:b\\"c\\[1\\]')
+    assert.equal(escapeCssIdent('a\nb'), 'a\\a b')
+
+    const seenSelectors = []
+    const { ctx, dispose } = createSlotCtx()
+    await withMockDom(
+      {
+        document: {
+          getElementById: () => null,
+          querySelector: (sel) => {
+            seenSelectors.push(sel)
+            return null
+          },
+        },
+      },
+      async () => {
+        applyRecapClient(ctx, { t: (k) => k })
+        toggleActiveRecap('id:with"quote[0]')
+        assert.ok(
+          seenSelectors.some((s) => s.includes('dsh-session-panel-id\\:with\\"quote\\[0\\]')),
+          `expected escaped selector, got: ${seenSelectors.join(', ')}`,
+        )
+        closeRecap()
+      },
+    )
+    dispose()
+
+    Object.defineProperty(globalThis, 'CSS', {
+      value: { escape: (v) => `ESC_${v}` },
+      configurable: true,
+      writable: true,
+    })
+    assert.equal(escapeCssIdent('foo'), 'ESC_foo')
+  } finally {
+    if (prevCss) Object.defineProperty(globalThis, 'CSS', prevCss)
+    else delete globalThis.CSS
+  }
 })
 
 test('toggleActiveRecap clears peek state and reveals collapsed native SessionPanel', async () => {
@@ -425,12 +501,7 @@ test('SessionPanelRecapSection sends uiLanguage without overriding language and 
 
   const runMountCycle = async (sessionId) => {
     reactStub.__resetHooks()
-    for (let i = 0; i < 2; i += 1) {
-      reactStub.__beginRender()
-      renderTree(Section({ sessionId }))
-      reactStub.__flushEffects()
-      await new Promise((r) => setImmediate(r))
-    }
+    await renderAndFlush(reactStub, Section, { sessionId }, 2)
   }
 
   openRecapFor('s-once', 'Once', { autoGenerate: true })
@@ -449,10 +520,7 @@ test('SessionPanelRecapSection sends uiLanguage without overriding language and 
 
   // Once real content arrives and activity changes, silent probe clears stale empty_session error.
   hasContent = true
-  reactStub.__beginRender()
-  renderTree(Section({ sessionId: 's-once', useSession: () => 'open:0:1' }))
-  reactStub.__flushEffects()
-  await new Promise((r) => setImmediate(r))
+  await renderAndFlush(reactStub, Section, { sessionId: 's-once', useSession: () => 'open:0:1' })
   reactStub.__beginRender()
   const treeAfterContent = renderTree(
     Section({ sessionId: 's-once', useSession: () => 'open:0:1' }),
@@ -472,6 +540,105 @@ test('SessionPanelRecapSection sends uiLanguage without overriding language and 
     'remounting after failed generation must not replay consumed panelGenerateReq',
   )
 
+  closeRecap()
+  dispose()
+})
+
+test('unmounting mid-regenerate aborts active request without stomping remounted state and notifyRecapUpdated triggers refresh', async () => {
+  const { applyRecapClient, openRecapFor, closeRecap, notifyRecapUpdated } = loaded.mod
+  const { reactStub } = loaded
+  const { ctx, registered, dispose } = createSlotCtx()
+
+  const signals = []
+  let releaseFirstRecap = null
+  let savedMarkdown = ''
+  let getCalls = 0
+  const apiFetch = async (path, _body, signal) => {
+    if (path === '/api/session-recap/recap/get') {
+      getCalls += 1
+      return {
+        ok: true,
+        json: async () =>
+          savedMarkdown
+            ? {
+                ok: true,
+                exists: true,
+                hasContent: true,
+                newEventCount: 0,
+                markdown: savedMarkdown,
+                meta: { generatedAt: Date.now() },
+              }
+            : { ok: true, exists: false, hasContent: true, newEventCount: 1 },
+      }
+    }
+    signals.push(signal)
+    if (signals.length === 1) {
+      await new Promise((resolve) => {
+        releaseFirstRecap = resolve
+      })
+      return { ok: false, json: async () => ({ ok: false, error: 'late settled' }) }
+    }
+    return new Promise(() => {})
+  }
+
+  applyRecapClient(ctx, { apiFetch, getLang: () => 'zh', t: (k) => k, autoRecap: false })
+  const Section = registered.get('conversation.session.panel.section')
+  const Actions = registered.get('conversation.session.panel.section.actions')
+
+  // Mount instance #1 and start regenerate.
+  openRecapFor('s-unmount', 'Unmount', { autoGenerate: true })
+  reactStub.__resetHooks()
+  await renderAndFlush(reactStub, Section, { sessionId: 's-unmount' }, 2)
+  assert.equal(signals.length, 1)
+  assert.equal(signals[0].aborted, false)
+
+  // Unmount mid-generation: must abort active regenerate controller and clear generating badge.
+  reactStub.__resetHooks()
+  assert.equal(signals[0].aborted, true, 'unmount must abort in-flight regenerate controller')
+  assert.equal(renderTree(Actions({ sessionId: 's-unmount' })), null)
+
+  // Remount instance #2, start a fresh regenerate, then let aborted request #1 settle late.
+  openRecapFor('s-unmount', 'Unmount', { autoGenerate: true })
+  await renderAndFlush(reactStub, Section, { sessionId: 's-unmount' }, 2)
+  assert.equal(signals.length, 2)
+  assert.equal(signals[1].aborted, false)
+  releaseFirstRecap()
+  await new Promise((r) => setImmediate(r))
+
+  const badgeTree = renderTree(Actions({ sessionId: 's-unmount' }))
+  const badgeTextNode = findNode(
+    badgeTree,
+    (n) => n.props?.['data-dsh-recap-panel-count'] !== undefined,
+  )
+  assert.ok(badgeTextNode, 'late aborted request must not clear active generating badge')
+
+  // Remount clean instance #3 and verify notifyRecapUpdated triggers an immediate probe refresh.
+  reactStub.__resetHooks()
+  savedMarkdown = ''
+  await renderAndFlush(reactStub, Section, { sessionId: 's-unmount' })
+  const getsBeforeNotify = getCalls
+
+  savedMarkdown = '## 在做什么\n外部已刷新'
+  notifyRecapUpdated('s-unmount')
+  await renderAndFlush(reactStub, Section, { sessionId: 's-unmount' })
+
+  assert.equal(getCalls, getsBeforeNotify + 1, 'notifyRecapUpdated should trigger immediate probe')
+  reactStub.__beginRender()
+  const refreshedTree = renderTree(Section({ sessionId: 's-unmount' }))
+  const expandedNode = findNode(
+    refreshedTree,
+    (n) => n.props?.['data-dsh-recap-panel-expanded'] !== undefined,
+  )
+  assert.ok(
+    expandedNode,
+    'remounted component should display refreshed expanded recap after notifyRecapUpdated',
+  )
+  assert.ok(
+    JSON.stringify(expandedNode).includes('外部已刷新'),
+    'expanded recap should include newly probed markdown content',
+  )
+
+  reactStub.__resetHooks()
   closeRecap()
   dispose()
 })

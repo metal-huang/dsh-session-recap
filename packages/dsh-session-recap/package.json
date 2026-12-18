@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-recap",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pure Node.js fork-aware session recap, native SessionPanel section, sidebar fork tree nesting, and branch auto-naming for DeepSeek Harness (DSH).",
   "license": "MIT",
   "type": "module",

@@ -53,8 +53,11 @@ DSH v4 普通分叉在磁盘头中不记录 `header.parentSession`。插件运�
 
 ## 开发与验证
 
+若直接从本地源码目录安装或加载插件，请先执行 `npm run build` 生成 `packages/dsh-session-recap/client.js`（发布到 npm 的包会通过 `prepublishOnly` 自动打包该产物）。
+
 ```bash
 npm install
+npm run build
 npm run check:full
 npm run e2e:api
 npm run e2e
