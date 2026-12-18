@@ -2,7 +2,9 @@
 
 [English](./README.md)
 
-面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 的**分叉感知会话回顾**插件：提供只读回顾卡片、侧栏分叉树嵌套与分支自动起名。
+面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 的**分叉感知会话回顾**插件：**纯 Node.js 零 Python/外部 CLI 依赖**，在 DSH 0.3+ 原生接入右侧 `SessionPanel`（DSH 0.2.2 或关闭面板时自动同位降级），提供只读回顾卡片、侧栏分叉树嵌套与分支自动起名。
+
+与偏重 Token/费用统计或依赖 `python3 + zstd` 的跨 Agent 总结插件不同，`dsh-session-recap` 专注 **DSH 原生分叉工作流**：精准切分继承历史与本分支自有进展、在侧栏以树形折叠展示分叉血缘、分支发散后自动起名，并在原生会话面板内提供可直达父/兄弟分支的只读回顾卡。
 
 ## 核心能力
 
@@ -13,11 +15,17 @@
 
 ## 安装
 
-在 DeepSeek Harness 插件市场搜索 `dsh-session-recap` 安装，或通过 npm 安装：
+在 DeepSeek Harness 插件市场搜索 `dsh-session-recap` 安装，或通过 DSH CLI 安装：
 
 ```bash
-npm install dsh-session-recap
+# Web profile
+dsh plugin --profile web add dsh-session-recap
+
+# Desktop profile
+dsh plugin --profile desktop add dsh-session-recap
 ```
+
+安装后重启桌面端（或刷新网页端）即可生效。
 
 ## 配置项
 

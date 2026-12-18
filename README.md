@@ -2,7 +2,9 @@
 
 [中文文档](./README.zh-CN.md)
 
-Fork-aware session recap, sidebar fork tree nesting, and branch auto-naming for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).
+Fork-aware session recap, sidebar fork tree nesting, and branch auto-naming for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) — **pure Node.js with zero Python or external CLI dependencies**, mounting natively inside DSH 0.3+ `SessionPanel` (with an identical right-margin dock fallback for DSH 0.2.2 or disabled panels).
+
+Unlike token-cost dashboards or Python/zstd-dependent cross-agent summarizers, `dsh-session-recap` focuses on **DSH fork-tree workflows**: separating inherited parent history from branch-own work, nesting forked branches in the sidebar, auto-naming diverged branches, and surfacing clickable parent/sibling links right inside DSH's native Session Panel.
 
 ## Features
 
@@ -13,11 +15,17 @@ Fork-aware session recap, sidebar fork tree nesting, and branch auto-naming for 
 
 ## Install
 
-Install from npm inside DeepSeek Harness Plugins Manager, or via CLI:
+Install from the DeepSeek Harness Plugins Manager (search `dsh-session-recap`), or via the DSH CLI:
 
 ```bash
-npm install dsh-session-recap
+# Web profile
+dsh plugin --profile web add dsh-session-recap
+
+# Desktop profile
+dsh plugin --profile desktop add dsh-session-recap
 ```
+
+Restart the app (or reload the web page) after installing.
 
 ## Configuration
 
