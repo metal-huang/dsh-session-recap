@@ -1,8 +1,8 @@
 # dsh-session-recap
 
-[中文文档](./README.zh-CN.md)
+English | [简体中文](./docs/README.zh-CN.md)
 
-Fork-aware session recap, sidebar fork tree nesting, and branch auto-naming for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) — **pure Node.js with zero Python or external CLI dependencies**, mounting natively inside DSH 0.3+ `SessionPanel` (with an identical right-margin dock fallback for DSH 0.2.2 or disabled panels).
+Fork-aware session recap, sidebar fork tree nesting, and branch auto-naming for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) — **pure Node.js with zero Python or external CLI dependencies**, mounting natively inside DSH 0.3+ `SessionPanel` (with an identical right-margin dock fallback for DSH 0.2.2 or disabled panels). Part of the [DeepSeek Harness Open-Source Ecosystem](https://metal-huang.github.io/dsh/) and verified with [dsh-plugin-toolchain](https://metal-huang.github.io/dsh/toolchain/).
 
 Unlike token-cost dashboards or Python/zstd-dependent cross-agent summarizers, `dsh-session-recap` focuses on **DSH fork-tree workflows**: separating inherited parent history from branch-own work, nesting forked branches in the sidebar, auto-naming diverged branches, and surfacing clickable parent/sibling links right inside DSH's native Session Panel.
 
@@ -46,6 +46,17 @@ All options live under `cordis.patch.yml` (`id: session-recap`):
 | `autoRename` | `true` | Auto-rename forked branches once they diverge |
 | `autoRenameUserMessages` | `2` | Branch-own user messages required before auto-renaming |
 | `autoRenameMaxChars` | `16` | Character cap for generated branch names |
+
+## FAQ
+
+- **Does `dsh-session-recap` require Python or external CLI tools?**
+  No. It runs in pure Node.js inside DSH with zero Python or external `zstd` CLI dependencies.
+- **Does generating a recap modify or append messages to my session log?**
+  No. Recaps run read-only via a side call and render inside the right-margin `SessionPanel` (or identical standalone right-margin card on DSH 0.2.2 / when `ui-session-panel` is disabled).
+- **How is it different from generic token/cost dashboards or cross-agent log summarizers?**
+  `dsh-session-recap` is built specifically for DSH fork trees: it splits inherited parent history from branch-own work at `inheritedEventCount`, nests forked sessions in the sidebar with elbow connectors, surfaces clickable parent/sibling links, and auto-names diverged branches without overwriting pinned titles.
+- **Will branch auto-naming overwrite a session title I set manually?**
+  No. Manually pinned titles are strictly preserved; only default/unrenamed fork suffixes like `(1)` or `(fork)` are auto-named once the branch accumulates enough user messages (default: 2).
 
 ## Notes on DSH v4 Fork Lineage
 

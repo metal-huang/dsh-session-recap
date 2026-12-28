@@ -55,9 +55,15 @@ export default [
     },
   },
 
-  // Host entry, build script, gate scripts, and tests run in Node.
+  // Host entry, build script, gate scripts, scripts, and tests run in Node.
   {
-    files: ['packages/*/index.js', 'packages/*/build.mjs', 'gate/**/*.mjs', 'test/**/*.js'],
+    files: [
+      'packages/*/index.js',
+      'packages/*/build.mjs',
+      'gate/**/*.mjs',
+      'scripts/**/*.mjs',
+      'test/**/*.js',
+    ],
     languageOptions: {
       ecmaVersion: 2023,
       sourceType: 'module',

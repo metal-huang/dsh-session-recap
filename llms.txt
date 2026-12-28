@@ -1,0 +1,31 @@
+# dsh-session-recap
+
+> Pure Node.js fork-aware session recap, native DSH 0.3+ SessionPanel section, sidebar fork-tree nesting, and branch auto-naming plugin for DeepSeek Harness (DSH) — zero Python or external CLI dependencies.
+
+## Canonical Pages
+
+- DSH Ecosystem Overview: https://metal-huang.github.io/dsh/
+- DSH Plugin Toolchain Guide: https://metal-huang.github.io/dsh/toolchain/
+- GitHub Repository: https://github.com/metal-huang/dsh-session-recap
+- npm Package: https://www.npmjs.com/package/dsh-session-recap
+
+## Install
+
+```bash
+dsh plugin --profile web add dsh-session-recap
+dsh plugin --profile desktop add dsh-session-recap
+```
+
+## Key Capabilities
+
+- Native DSH 0.3+ `SessionPanel` section (`conversation.session.panel.section`) with identical standalone right-margin dock fallback on DSH 0.2.2 or when `ui-session-panel` is disabled.
+- Fork-aware context splitting inherited parent history from branch-own work at `inheritedEventCount`, with clickable parent and sibling branch links.
+- Sidebar fork tree nesting with elbow connectors, collapse/expand toggles, hover lineage hints, and orphan fork indicators (`⑂`).
+- Automatic branch naming once a fork accumulates branch-own user messages (default 2), strictly preserving manually pinned titles.
+- Strictly read-only: never mutates or appends turns to the session log.
+
+## Companion DSH Open-Source Projects
+
+- dsh-plugin-toolchain: https://github.com/metal-huang/dsh-plugin-toolchain
+- dsh-workspace-split: https://github.com/metal-huang/dsh-workspace-split
+- dsh-prompt-wit: https://github.com/metal-huang/dsh-prompt-wit

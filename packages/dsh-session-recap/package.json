@@ -4,11 +4,15 @@
   "description": "Pure Node.js fork-aware session recap, native SessionPanel section, sidebar fork tree nesting, and branch auto-naming for DeepSeek Harness (DSH).",
   "license": "MIT",
   "type": "module",
-  "author": "Metal Heart",
+  "author": {
+    "name": "metal-huang",
+    "url": "https://github.com/metal-huang"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
+    "deepseek-harness-plugin",
     "session-recap",
     "session-panel",
     "fork-tree",
@@ -18,7 +22,7 @@
     "fork",
     "branch"
   ],
-  "homepage": "https://github.com/metal-huang/dsh-session-recap#readme",
+  "homepage": "https://metal-huang.github.io/dsh/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/metal-huang/dsh-session-recap.git"

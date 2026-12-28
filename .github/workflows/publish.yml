@@ -135,7 +135,7 @@ jobs:
 
       - name: Verify
         if: steps.version.outputs.release == 'true'
-        run: npm run check
+        run: npm run check && npm run check:pack
 
       - name: Publish to npm
         if: steps.version.outputs.release == 'true' && steps.version.outputs.already == 'false'

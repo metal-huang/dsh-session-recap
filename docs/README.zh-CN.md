@@ -1,6 +1,6 @@
 # dsh-session-recap（会话回顾）
 
-[English](./README.md)
+[English](../README.md)
 
 面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 的**分叉感知会话回顾**插件：**纯 Node.js 零 Python/外部 CLI 依赖**，在 DSH 0.3+ 原生接入右侧 `SessionPanel`（DSH 0.2.2 或关闭面板时自动同位降级），提供只读回顾卡片、侧栏分叉树嵌套与分支自动起名。
 
@@ -65,4 +65,4 @@ npm run e2e
 
 ## 许可证
 
-[MIT](./LICENSE)
+[MIT](../LICENSE)
