@@ -1,6 +1,6 @@
 # dsh-session-recap
 
-> Pure Node.js fork-aware session recap, native DSH 0.3+ SessionPanel section, sidebar fork-tree nesting, and branch auto-naming plugin for DeepSeek Harness (DSH) — zero Python or external CLI dependencies.
+> Pure Node.js fork-aware session recap, native `SessionPanel` section, sidebar fork-tree nesting, and branch auto-naming plugin for DeepSeek Harness (DSH) — zero Python or external CLI dependencies.
 
 ## Canonical Pages
 
@@ -11,21 +11,24 @@
 
 ## Install
 
+For `dsh web` (`web` profile):
+
 ```bash
 dsh plugin --profile web add dsh-session-recap
-dsh plugin --profile desktop add dsh-session-recap
 ```
+
+For DeepSeek Harness Desktop, install/enable `dsh-session-recap` from the Desktop app's built-in Plugins Manager (the external `dsh plugin` CLI refuses to modify the Electron-managed `desktop` profile).
 
 ## Key Capabilities
 
-- Native DSH 0.3+ `SessionPanel` section (`conversation.session.panel.section`) with identical standalone right-margin dock fallback on DSH 0.2.2 or when `ui-session-panel` is disabled.
-- Fork-aware context splitting inherited parent history from branch-own work at `inheritedEventCount`, with clickable parent and sibling branch links.
+- Native `SessionPanel` section (`conversation.session.panel.section`, `order: 300`) wherever DSH provides the slot (e.g. DSH 0.3+ and 0.2.3-alpha+ with `ui-session-panel` enabled), with an identical standalone right-margin dock fallback when `ui-session-panel` is unavailable or disabled (such as DSH 0.2.2 prereleases).
+- Fork-aware context splitting inherited parent history from branch-own work at `inheritedEventCount`, with clickable parent and sibling branch links (sibling list carries titles and links only, without reading sibling transcripts).
 - Sidebar fork tree nesting with elbow connectors, collapse/expand toggles, hover lineage hints, and orphan fork indicators (`⑂`).
-- Automatic branch naming once a fork accumulates branch-own user messages (default 2), strictly preserving manually pinned titles.
-- Strictly read-only: never mutates or appends turns to the session log.
+- Automatic branch naming once an ordinary fork accumulates branch-own user messages (default 2), strictly preserving user-set titles (falls back to first-own-message truncation if the model is unavailable or returns invalid output).
+- Recap generation is strictly read-only for session messages (appends no turns); optional auto-naming separately updates session titles via `session/title` metadata events.
 
 ## Companion DSH Open-Source Projects
 
 - dsh-plugin-toolchain: https://github.com/metal-huang/dsh-plugin-toolchain
-- dsh-workspace-split: https://github.com/metal-huang/dsh-workspace-split
+- @metal-huang/dsh-workspace-split (repo: dsh-workspace-split): https://github.com/metal-huang/dsh-workspace-split
 - dsh-prompt-wit: https://github.com/metal-huang/dsh-prompt-wit

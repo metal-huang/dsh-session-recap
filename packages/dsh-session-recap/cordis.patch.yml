@@ -6,17 +6,17 @@
         features:
           # 列表分叉标记 + 出身信息 + 分支自动起名
           fork: true
-          # 两个入口 + 回顾卡片
+          # 原生 SessionPanel 回顾分区 + 输入框/侧栏入口 + 无原生面板时的右侧降级卡片
           recap: true
-        # 单次回顾送入模型的会话摘录总字符预算
+        # 会话摘录字符预算（不含提示词模板与分支元数据）
         maxTranscriptChars: 60000
-        # 单条消息摘录上限
+        # 单条事件/工具调用摘录字符上限
         maxEventChars: 1500
-        # 兄弟分支最多对比几个
+        # 提示词与分支导航中最多列出的兄弟分支标题/链接数（不读正文）
         maxSiblings: 5
-        # 回顾输出上限（tokens）
+        # 回顾生成与分支自动起名共用的模型输出上限（tokens）
         maxOutputTokens: 4096
-        # 回顾语言：auto（跟随会话内容）| zh | en
+        # 回顾语言：auto（按正文检测中/英文，无法判别时回退界面语言）| zh | en
         language: auto
         # 指定模型路由；null 表示跟随默认模型
         # model: { provider: deepseek, model: deepseek-chat }
