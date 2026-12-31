@@ -12,11 +12,15 @@ import {
   isOrdinaryFork,
   prefixFingerprint,
   matchesPrefix,
+  inferParent,
   inferParentId,
   clearInferenceCache,
   readSessionLog,
+  readSessionLogResult,
   readAuthoritativeTitle,
+  readAuthoritativeTitleResult,
   listSessionSummaries,
+  listSessionSummariesDetailed,
   buildForkTree,
   findParent,
   findSiblings,
@@ -29,6 +33,7 @@ import {
   drainOptionalJson,
   registerStreamingRoute,
   resolveLlmRoute,
+  resolveLlmRouteDetailed,
   streamLlmText,
   openRecapStore,
 } from '../packages/dsh-session-recap/src/shared/host_utils.mjs'
@@ -310,7 +315,7 @@ test('isOrdinaryFork, prefixFingerprint, matchesPrefix, and inferParentId handle
   )
 })
 
-test('inferParentId tie-breaks by highest inheritedEventCount, then earliest createdAt, then id', () => {
+test('inferParent returns explicit four-state outcomes and never auto-attributes ambiguous ties', () => {
   const shared3 = [
     makeUserEvent(0, 'u0'),
     makeAssistantEvent(1, 'a1', true),
@@ -347,10 +352,194 @@ test('inferParentId tie-breaks by highest inheritedEventCount, then earliest cre
     events: [...shared3, makeUserEvent(3, 'own')],
   }
 
-  // Highest inheritedEventCount (midFork: 2 < 3) beats roots (0 < 3).
+  // Authoritative header parentSession.
+  assert.deepEqual(
+    inferParent({ id: 'auth', header: { parentSession: 'p-auth' }, events: [] }, []),
+    {
+      status: 'authoritative',
+      parentId: 'p-auth',
+      candidates: ['p-auth'],
+      reason: 'header_parent_session',
+    },
+  )
+
+  // Unique highest inheritedEventCount (midFork: 2 < 3) beats roots (0 < 3) -> exact.
+  assert.deepEqual(inferParent(child, [rootEarlyA, rootLate, midFork]), {
+    status: 'exact',
+    parentId: 'mid-fork',
+    candidates: ['mid-fork'],
+    reason: 'prefix_unique',
+  })
   assert.equal(inferParentId(child, [rootEarlyA, rootLate, midFork]), 'mid-fork')
-  // Same inheritedEventCount (0): earliest createdAt (100 < 200), then earliest id ('root-a' < 'root-b').
-  assert.equal(inferParentId(child, [rootLate, rootEarlyB, rootEarlyA]), 'root-a')
+
+  // Multiple tied top-tier candidates -> ambiguous, parentId MUST be undefined (never auto-attributed).
+  assert.deepEqual(inferParent(child, [rootLate, rootEarlyB, rootEarlyA]), {
+    status: 'ambiguous',
+    parentId: undefined,
+    candidates: ['root-a', 'root-b', 'root-late'],
+    reason: 'multiple_candidates',
+  })
+  assert.equal(inferParentId(child, [rootLate, rootEarlyB, rootEarlyA]), undefined)
+
+  // Unknown states distinguish subagent, no inherited events, insufficient events, and no match.
+  assert.equal(inferParent(null, []).reason, 'missing_target')
+  assert.equal(
+    inferParent({ id: 'sub', header: { origin: 'subagent' }, events: [] }, []).reason,
+    'subagent_excluded',
+  )
+  assert.equal(inferParent(rootEarlyA, [rootLate]).reason, 'no_inherited_events')
+  assert.equal(
+    inferParent(
+      { id: 'short', header: { isSeeded: true }, inheritedEventCount: 5, events: shared3 },
+      [],
+    ).reason,
+    'insufficient_events',
+  )
+  assert.equal(inferParent(child, []).reason, 'no_matching_candidate')
+})
+
+test('listSessionSummariesDetailed and getLineage distinguish ambiguous forks, host read errors, missing data, and parentless sessions', async () => {
+  const shared = [makeUserEvent(0, 'dup q'), makeAssistantEvent(1, 'dup a', true)]
+  const records = [
+    { header: { id: 'r-a', createdAt: 100, isSeeded: false } },
+    { header: { id: 'r-b', createdAt: 120, isSeeded: false } },
+    { header: { id: 'f-ambig', createdAt: 200, isSeeded: true } },
+    { header: { id: 'f-orphan', createdAt: 220, isSeeded: true } },
+  ]
+  const logs = {
+    'r-a': { session: records[0].header, inheritedEventCount: 0, events: shared },
+    'r-b': { session: records[1].header, inheritedEventCount: 0, events: shared },
+    'f-ambig': {
+      session: records[2].header,
+      inheritedEventCount: 2,
+      events: [...shared, makeUserEvent(2, 'ambig own')],
+    },
+    'f-orphan': {
+      session: records[3].header,
+      inheritedEventCount: 2,
+      events: [
+        makeUserEvent(0, 'gone q'),
+        makeAssistantEvent(1, 'gone a'),
+        makeUserEvent(2, 'own'),
+      ],
+    },
+  }
+  let reads = 0
+  const ctx = makeQueryCtx(records, logs, (id) => {
+    reads += 1
+    return logs[id]
+  })
+
+  const first = await listSessionSummariesDetailed(ctx)
+  assert.equal(first.diagnostics.length, 0)
+  const ambig = first.summaries.find((s) => s.id === 'f-ambig')
+  assert.equal(ambig?.parentSession, undefined)
+  assert.equal(ambig?.lineageStatus, 'ambiguous')
+  assert.equal(ambig?.lineageReason, 'multiple_candidates')
+  assert.deepEqual(ambig?.lineageCandidates, ['r-a', 'r-b'])
+
+  const orphan = first.summaries.find((s) => s.id === 'f-orphan')
+  assert.equal(orphan?.lineageStatus, 'unknown')
+  assert.equal(orphan?.lineageReason, 'no_matching_candidate')
+  assert.equal(first.summaries.find((s) => s.id === 'r-a')?.lineageReason, 'not_a_fork')
+
+  // Cached repeat preserves ambiguous state without re-reading logs.
+  const lineage = await getLineage(ctx, 'f-ambig')
+  assert.equal(reads, 4)
+  assert.equal(lineage.parent, undefined)
+  assert.equal(lineage.lineageStatus, 'ambiguous')
+  assert.deepEqual(lineage.lineageCandidates, ['r-a', 'r-b'])
+
+  // Host error vs missing candidate log are distinguished in lineageReason & diagnostics.
+  const errCtx = makeQueryCtx(records.slice(0, 3), logs, (id) => {
+    if (id === 'r-a') throw new Error('disk EIO')
+    return logs[id]
+  })
+  const errRes = await listSessionSummariesDetailed(errCtx)
+  assert.equal(
+    errRes.summaries.find((s) => s.id === 'f-ambig')?.lineageReason,
+    'candidate_read_failed',
+  )
+  assert.ok(
+    errRes.diagnostics.some(
+      (d) => d.code === 'session_read_failed' && d.sessionId === 'r-a' && d.message.includes('EIO'),
+    ),
+  )
+
+  const missCtx = makeQueryCtx(records.slice(0, 3), logs, (id) =>
+    id === 'r-a' ? undefined : logs[id],
+  )
+  const missRes = await listSessionSummariesDetailed(missCtx)
+  assert.equal(
+    missRes.summaries.find((s) => s.id === 'f-ambig')?.lineageReason,
+    'candidate_missing',
+  )
+  assert.equal(missRes.diagnostics.length, 0)
+})
+
+test('readSessionLogResult and readAuthoritativeTitleResult surface structured diagnostics and distinguish missing from host errors', async () => {
+  assert.equal((await readSessionLogResult({}, '')).reason, 'invalid_id')
+  assert.equal((await readSessionLogResult({}, 's1')).reason, 'service_unavailable')
+  assert.equal((await readAuthoritativeTitleResult({}, 's1')).reason, 'service_unavailable')
+
+  const missingCtx = {
+    get(name) {
+      if (name === 'sessionQuery') {
+        return { readSession: async () => undefined, readTitle: async () => undefined }
+      }
+      return undefined
+    },
+  }
+  const missLog = await readSessionLogResult(missingCtx, 's-missing')
+  assert.equal(missLog.ok, false)
+  assert.equal(missLog.reason, 'not_found')
+  assert.equal(missLog.diagnostics.length, 0)
+
+  const missTitle = await readAuthoritativeTitleResult(missingCtx, 's-missing')
+  assert.equal(missTitle.ok, false)
+  assert.equal(missTitle.reason, 'not_found')
+  assert.equal(missTitle.diagnostics.length, 0)
+
+  // Query fails, live fallback rescues -> ok: true, source: 'live', diagnostics retains query failure.
+  const fallbackCtx = {
+    get(name) {
+      if (name === 'sessionQuery') {
+        return {
+          readSession: async () => {
+            throw new Error('query boom')
+          },
+          readTitle: async () => {
+            throw new Error('title boom')
+          },
+        }
+      }
+      if (name === 'sessionTitle') {
+        return { get: () => ({ title: 'Live Title', source: { kind: 'user' } }) }
+      }
+      return undefined
+    },
+    sessions: {
+      get: (id) => ({ id, header: { id }, inheritedEventCount: 0, events: [] }),
+    },
+  }
+  const rescuedLog = await readSessionLogResult(fallbackCtx, 's1')
+  assert.equal(rescuedLog.ok, true)
+  assert.equal(rescuedLog.source, 'live')
+  assert.equal(rescuedLog.diagnostics[0]?.code, 'session_read_failed')
+
+  const rescuedTitle = await readAuthoritativeTitleResult(fallbackCtx, 's1')
+  assert.equal(rescuedTitle.ok, true)
+  assert.equal(rescuedTitle.source, 'live')
+  assert.equal(rescuedTitle.diagnostics[0]?.code, 'title_read_failed')
+
+  // Query throws with no live fallback -> host_error with diagnostic.
+  const failOnlyCtx = {
+    get: (name) => (name === 'sessionQuery' ? fallbackCtx.get('sessionQuery') : undefined),
+  }
+  const failedLog = await readSessionLogResult(failOnlyCtx, 's1')
+  assert.equal(failedLog.ok, false)
+  assert.equal(failedLog.reason, 'host_error')
+  assert.equal(failedLog.diagnostics[0]?.source, 'sessionQuery.readSession')
 })
 
 test('listSessionSummaries negatively caches unresolvable orphans until corpus changes or cache clears', async () => {
@@ -862,6 +1051,78 @@ test('openRecapStore falls back to in-memory Maps and roundtrips through mock Kv
   assert.deepEqual(store2.get('recaps', 's2'), { markdown: 'persisted' })
   assert.deepEqual(store2.get('titles', 'old'), { title: 'override' })
   await store2.close()
+})
+
+test('openRecapStore.getDiagnostics distinguishes unavailable backend, open failure, and write failure', async () => {
+  const unavailable = openRecapStore({}, 'dom_unavail')
+  await unavailable.ready
+  const unavailDiag = unavailable.getDiagnostics()
+  assert.equal(unavailDiag.mode, 'memory_unavailable')
+  assert.equal(unavailDiag.healthy, false)
+  assert.equal(unavailDiag.diagnostics[0]?.code, 'storage_unavailable')
+  await unavailable.close()
+
+  const brokenStorageCtx = {
+    get(name) {
+      if (name !== 'storage') return undefined
+      return {
+        get: () => ({
+          kv: {
+            open: async () => {
+              throw new Error('corrupt index')
+            },
+          },
+        }),
+      }
+    },
+  }
+  const openFailed = openRecapStore(brokenStorageCtx, 'dom_broken')
+  await openFailed.ready
+  const openFailDiag = openFailed.getDiagnostics()
+  assert.equal(openFailDiag.mode, 'memory_fallback')
+  assert.equal(openFailDiag.healthy, false)
+  assert.equal(openFailDiag.diagnostics[0]?.code, 'storage_open_failed')
+  assert.match(openFailDiag.diagnostics[0]?.message ?? '', /corrupt index/)
+  await openFailed.close()
+
+  const harness = makeMockKvHarness()
+  const okStore = openRecapStore(harness.ctx, 'dom_ok')
+  await okStore.ready
+  assert.equal(okStore.getDiagnostics().mode, 'persistent')
+  assert.equal(okStore.getDiagnostics().healthy, true)
+
+  harness.failNextPut()
+  await okStore.put('lineage', 's-err', { parentId: 'p1' })
+  const afterFail = okStore.getDiagnostics()
+  assert.equal(afterFail.healthy, false)
+  assert.equal(afterFail.diagnostics[0]?.code, 'storage_write_failed')
+  assert.equal(afterFail.diagnostics[0]?.table, 'lineage')
+  assert.equal(afterFail.diagnostics[0]?.key, 's-err')
+  await okStore.close()
+})
+
+test('resolveLlmRouteDetailed captures probe failures while falling back to default model', () => {
+  const ctx = {
+    sessions: {
+      get: () => ({
+        requestHeader: () => {
+          throw new Error('header unreadable')
+        },
+      }),
+    },
+    get(name) {
+      if (name === 'agentDefaultModel') {
+        return { currentSelection: () => ({ provider: 'def-p', model: 'def-m' }) }
+      }
+      return undefined
+    },
+  }
+  const res = resolveLlmRouteDetailed(ctx, 's1', null)
+  assert.deepEqual(res.route, { provider: 'def-p', model: 'def-m' })
+  assert.equal(res.source, 'default')
+  assert.equal(res.diagnostics.length, 1)
+  assert.equal(res.diagnostics[0].code, 'route_probe_failed')
+  assert.equal(res.diagnostics[0].source, 'session.requestHeader')
 })
 
 // ---------- time.mjs ----------

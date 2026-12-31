@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "noImplicitAny": true,
+    "strictNullChecks": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "packages/dsh-session-recap/index.js",
+    "packages/dsh-session-recap/src/shared/*.mjs",
+    "packages/dsh-session-recap/src/fork/rename.mjs",
+    "packages/dsh-session-recap/src/recap/host.mjs"
+  ]
+}

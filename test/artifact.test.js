@@ -163,3 +163,30 @@ test('the artifact is not tracked by git', () => {
   }
   assert.equal(tracked, false, 'client.js is generated; committing it defeats the point')
 })
+
+test('core modules enable // @ts-check and pass tsconfig.check.json cleanly', () => {
+  const coreFiles = [
+    'packages/dsh-session-recap/index.js',
+    'packages/dsh-session-recap/src/shared/extract.mjs',
+    'packages/dsh-session-recap/src/shared/host_utils.mjs',
+    'packages/dsh-session-recap/src/shared/lineage.mjs',
+    'packages/dsh-session-recap/src/shared/time.mjs',
+    'packages/dsh-session-recap/src/fork/rename.mjs',
+    'packages/dsh-session-recap/src/recap/host.mjs',
+  ]
+  for (const rel of coreFiles) {
+    const firstLine = readFileSync(join(ROOT, rel), 'utf8').split(/\r?\n/, 1)[0]
+    assert.equal(firstLine, '// @ts-check', `${rel} must opt into // @ts-check`)
+  }
+  const tscBin = join(
+    ROOT,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'tsc.cmd' : 'tsc',
+  )
+  execFileSync(tscBin, ['-p', 'tsconfig.check.json'], {
+    cwd: ROOT,
+    stdio: 'pipe',
+    shell: process.platform === 'win32',
+  })
+})

@@ -1,8 +1,9 @@
+// @ts-check
 /**
  * 分支血缘捕获与分支自动起名。
  *
  * 两个职责：
- * 1. 监听 session/created：在普通 fork 会话创建瞬间捕获并持久化血缘关系（parentId、inheritedEventCount）。
+ * 1. 监听 session/created：在普通 fork 会话创建瞬间捕获并持久化血缘关系（parentId、inheritedEventCount、status、reason）。
  * 2. 监听 session/event（user/message 与 turn/end）：fork 分支积累满 autoRenameUserMessages（默认 2）条
  *    自有用户消息后，用模型为其生成简短的分支名（≤ autoRenameMaxChars，无父前缀、无 (fork) 后缀）；
  *    通过标题归属台账（titles 表）区分自家起名与用户手改，用户手动钉住的标题永不覆盖；
@@ -17,13 +18,14 @@ import {
 } from '../shared/extract.mjs'
 import {
   clearInferenceCache,
-  inferParentId,
+  inferParent,
   isOrdinaryFork,
-  listSessionSummaries,
+  listSessionSummariesDetailed,
   matchesPrefix,
   prefixFingerprint,
   readAuthoritativeTitle,
   readSessionLog,
+  readSessionLogResult,
 } from '../shared/lineage.mjs'
 import {
   jsonResponse,
@@ -33,6 +35,23 @@ import {
   resolveLlmRoute,
   streamLlmText,
 } from '../shared/host_utils.mjs'
+
+/**
+ * @typedef {import('../shared/extract.mjs').SessionEvent} SessionEvent
+ * @typedef {import('../shared/lineage.mjs').LineageDiagnostic} LineageDiagnostic
+ * @typedef {import('../shared/lineage.mjs').LineageOutcome} LineageOutcome
+ * @typedef {import('../shared/lineage.mjs').LineageReason} LineageReason
+ * @typedef {import('../shared/lineage.mjs').LineageStatus} LineageStatus
+ * @typedef {import('../shared/lineage.mjs').SessionHeader} SessionHeader
+ * @typedef {import('../shared/lineage.mjs').SessionLogSnapshot} SessionLogSnapshot
+ * @typedef {import('../shared/lineage.mjs').SessionSummary} SessionSummary
+ * @typedef {import('../shared/host_utils.mjs').RecapStore} RecapStore
+ * @typedef {{
+ *   processed: Set<string>,
+ *   inFlight: Set<string>,
+ *   userPinned: Map<string, { title: string, via: string, at: number }>,
+ * }} ForkRuntimeState
+ */
 
 const RENAME_TIMEOUT_MS = 30_000
 const MAX_ACCEPTED_RAW_CHARS = 32
@@ -47,14 +66,30 @@ const LABEL_PREFIX_RE = /^(?:分支名|分支标题|标题|名称|branch\s*name|
 const OUTER_WRAP_RE = /^[\s"'`*_「『《【]+|[\s"'`*_」』》】]+$/g
 const TRAILING_PUNCT_RE = /[\s。．.，,、；;：:！!？?—–-]+$/
 
-/** 按 store 或 ctx 隔离运行期状态，避免多实例与单元测试串态。 */
+/**
+ * 按 store 或 ctx 隔离运行期状态，避免多实例与单元测试串态。
+ * @type {WeakMap<object, ForkRuntimeState>}
+ */
 const runtimeStates = new WeakMap()
+
+/**
+ * 尝试向宿主 logger 输出结构化告警，绝不抛出异常。
+ * @param {any} ctx
+ * @param {string} message
+ * @param {unknown} [detail]
+ */
+function logForkWarning(ctx, message, detail) {
+  try {
+    const logger = typeof ctx?.logger === 'function' ? ctx.logger('dsh-session-recap') : ctx?.logger
+    logger?.warn?.(message, detail)
+  } catch {}
+}
 
 /**
  * 获取当前插件实例的运行期状态。
  * @param {any} ctx
- * @param {any} store
- * @returns {{ processed: Set<string>, inFlight: Set<string>, userPinned: Map<string, object> }}
+ * @param {RecapStore | undefined} store
+ * @returns {ForkRuntimeState}
  */
 function getRuntimeState(ctx, store) {
   const key = store ?? ctx
@@ -208,6 +243,10 @@ function buildRenamePrompt(ownMessages, maxChars) {
 
 /**
  * 解析分支起名所用的模型路由（无 llm 服务或无路由时返回 undefined）。
+ * @param {any} ctx
+ * @param {string} sessionId
+ * @param {any} config
+ * @returns {Promise<{ provider: string, model: string, reasoningEffort?: string } | undefined>}
  */
 async function resolveRenameRoute(ctx, sessionId, config) {
   const llm = getService(ctx, 'llm')
@@ -242,22 +281,30 @@ async function generateBranchName(ctx, params) {
       reasoningEffort: 'off',
     })
     return sanitizeBranchName(raw, maxChars) || fallback
-  } catch {
+  } catch (error) {
+    logForkWarning(ctx, `[session-recap] auto-rename LLM failed for ${sessionId}`, error)
     return fallback
   }
 }
 
 /**
  * 收集分叉切点之后本分支自己的 session/title 事件。
+ * @param {SessionEvent[]} events
+ * @param {number} inheritedEventCount
+ * @returns {Array<SessionEvent & { seq: number }>}
  */
 function collectOwnTitleEvents(events, inheritedEventCount) {
   return events.filter(
+    /** @returns {e is SessionEvent & { seq: number }} */
     (e) => e?.type === 'session/title' && typeof e.seq === 'number' && e.seq >= inheritedEventCount,
   )
 }
 
 /**
  * 找到本分支第一条自有用户消息的 seq（若尚无则返回 Infinity）。
+ * @param {SessionEvent[]} events
+ * @param {number} inheritedEventCount
+ * @returns {number}
  */
 function findFirstOwnUserSeq(events, inheritedEventCount) {
   for (const e of events) {
@@ -271,6 +318,8 @@ function findFirstOwnUserSeq(events, inheritedEventCount) {
 /**
  * 严格判定当前 user 来源标题是否属于经 `/api/session-recap/fork-meta` 权威登记的 DSH 自动继承标题。
  * 零时间窗口启发式：仅当台账明确记为 `fork-inherited` 且文本/序号唯一吻合、且早于首条自有用户消息时放行。
+ * @param {{ title: string, ledger: any, events: SessionEvent[], inheritedEventCount: number }} params
+ * @returns {boolean}
  */
 function isStrictDshAutoTitle(params) {
   const { title, ledger, events, inheritedEventCount } = params
@@ -287,7 +336,7 @@ function isStrictDshAutoTitle(params) {
 /**
  * 检查当前权威标题是否已被用户手动钉住（仅放行经 fork-meta 登记的唯一自动继承标题）。
  * @param {any} ctx
- * @param {{ sessionId: string, events: any[], inheritedEventCount: number, store: any, state: any }} opts
+ * @param {{ sessionId: string, events: SessionEvent[], inheritedEventCount: number, store: RecapStore | undefined, state: ForkRuntimeState }} opts
  * @returns {Promise<boolean>}
  */
 async function isUserPinnedTitle(ctx, opts) {
@@ -306,6 +355,11 @@ async function isUserPinnedTitle(ctx, opts) {
 
 /**
  * 读取分支继承事件数（优先日志快照，再回退活会话、持久化血缘与会话头）。
+ * @param {SessionLogSnapshot | undefined} snap
+ * @param {any} session
+ * @param {any} lineageRec
+ * @param {SessionHeader} header
+ * @returns {number}
  */
 function resolveInheritedCount(snap, session, lineageRec, header) {
   const candidates = [
@@ -322,9 +376,14 @@ function resolveInheritedCount(snap, session, lineageRec, header) {
 
 /**
  * 解析合并了持久化 parentId 的会话头与继承计数。
+ * @param {SessionLogSnapshot | undefined} snap
+ * @param {any} session
+ * @param {any} lineageRec
+ * @returns {{ header: SessionHeader, effectiveHeader: SessionHeader, inheritedEventCount: number }}
  */
 function resolveForkIdentity(snap, session, lineageRec) {
-  const header = session?.header ?? snap?.header ?? snap?.session ?? {}
+  /** @type {SessionHeader} */
+  const header = session?.header ?? snap?.header ?? {}
   const inheritedEventCount = resolveInheritedCount(snap, session, lineageRec, header)
   const parentId = header.parentSession || lineageRec?.parentId
   const effectiveHeader = parentId ? { ...header, parentSession: parentId } : header
@@ -333,6 +392,11 @@ function resolveForkIdentity(snap, session, lineageRec) {
 
 /**
  * 校验前置状态与台账记录，判断是否已无需处理（仅跳过已自动命名过的 `via: 'auto'`）。
+ * @param {string} sessionId
+ * @param {any} config
+ * @param {RecapStore | undefined} store
+ * @param {ForkRuntimeState} state
+ * @returns {Promise<boolean>}
  */
 async function isAlreadyHandled(sessionId, config, store, state) {
   if (config?.autoRename === false) return true
@@ -348,6 +412,8 @@ async function isAlreadyHandled(sessionId, config, store, state) {
 
 /**
  * 判断解析出的身份信息是否代表非 subagent 普通分叉。
+ * @param {{ header: SessionHeader, effectiveHeader: SessionHeader, inheritedEventCount: number }} identity
+ * @returns {boolean}
  */
 function isOrdinaryForkIdentity(identity) {
   if (identity.header.origin === 'subagent') return false
@@ -357,8 +423,11 @@ function isOrdinaryForkIdentity(identity) {
 /**
  * 校验一个会话是否满足分支自动起名的全部门槛。
  * @param {any} ctx
- * @param {{ sessionId: string, liveSession: any, config: any, store: any, state: any }} opts
- * @returns {Promise<{ ok: boolean, session?: any, sessionTitle?: any, ownMessages?: string[], parentId?: string, header?: any, inheritedEventCount?: number }>}
+ * @param {{ sessionId: string, liveSession: any, config: any, store: RecapStore | undefined, state: ForkRuntimeState }} opts
+ * @returns {Promise<
+ *   | { ok: false }
+ *   | { ok: true, session: any, sessionTitle: any, ownMessages: string[], inheritedEventCount: number }
+ * >}
  */
 async function evaluateRenameCandidate(ctx, opts) {
   const { sessionId, liveSession, config, store, state } = opts
@@ -391,6 +460,9 @@ async function evaluateRenameCandidate(ctx, opts) {
 
 /**
  * 从分叉后事件中抽取非空用户消息文本。
+ * @param {SessionEvent[]} events
+ * @param {number} inheritedEventCount
+ * @returns {string[]}
  */
 function collectOwnUserMessages(events, inheritedEventCount) {
   const { own } = splitInheritedAndOwn(events, inheritedEventCount)
@@ -402,6 +474,9 @@ function collectOwnUserMessages(events, inheritedEventCount) {
 
 /**
  * 获取会话事件数组（优先日志快照，回退活会话）。
+ * @param {SessionLogSnapshot | undefined} snap
+ * @param {any} session
+ * @returns {SessionEvent[]}
  */
 function resolveSessionEvents(snap, session) {
   if (Array.isArray(snap?.events)) return snap.events
@@ -412,8 +487,8 @@ function resolveSessionEvents(snap, session) {
 /**
  * 校验自有用户消息数量与标题写入服务是否就绪。
  * @param {any} ctx
- * @param {{ session: any, snap: any, inheritedEventCount: number, config: any }} opts
- * @returns {{ ok: boolean, session?: any, sessionTitle?: any, ownMessages?: string[] }}
+ * @param {{ session: any, snap: SessionLogSnapshot | undefined, inheritedEventCount: number, config: any }} opts
+ * @returns {{ ok: false } | { ok: true, session: any, sessionTitle: any, ownMessages: string[] }}
  */
 function checkThresholdAndDeps(ctx, opts) {
   const { session, snap, inheritedEventCount, config } = opts
@@ -431,6 +506,9 @@ function checkThresholdAndDeps(ctx, opts) {
 
 /**
  * 持锁状态下执行校验、生成分支名、先记台账再调用 rename。
+ * @param {any} ctx
+ * @param {{ sessionId: string, liveSession: any, config: any, store: RecapStore | undefined, state: ForkRuntimeState }} opts
+ * @returns {Promise<boolean>}
  */
 async function runRenameUnderLock(ctx, opts) {
   const { sessionId, liveSession, config, store, state } = opts
@@ -467,7 +545,8 @@ async function runRenameUnderLock(ctx, opts) {
   try {
     await candidate.sessionTitle.rename(candidate.session, name)
     return true
-  } catch {
+  } catch (error) {
+    logForkWarning(ctx, `[session-recap] sessionTitle.rename failed for ${sessionId}`, error)
     return false
   }
 }
@@ -475,7 +554,7 @@ async function runRenameUnderLock(ctx, opts) {
 /**
  * 核心执行函数：在任何 await 之前同步加每会话 inFlight 锁，杜绝并发竞态。
  * @param {any} ctx
- * @param {{ sessionId: string, liveSession: any, config: any, store: any }} opts
+ * @param {{ sessionId: string, liveSession: any, config: any, store: RecapStore | undefined }} opts
  * @returns {Promise<boolean>}
  */
 async function executeRename(ctx, opts) {
@@ -495,7 +574,7 @@ async function executeRename(ctx, opts) {
  * @param {any} ctx Host context
  * @param {string} sessionId 会话 id
  * @param {any} config 插件配置
- * @param {any} store 持久化存储
+ * @param {RecapStore | undefined} store 持久化存储
  * @returns {Promise<boolean>} 是否成功触发重命名
  */
 export async function checkAndRename(ctx, sessionId, config, store) {
@@ -507,7 +586,7 @@ export async function checkAndRename(ctx, sessionId, config, store) {
  * 在事件总线上注册监听器，并把卸载函数挂入 ctx.effect。
  * @param {any} ctx
  * @param {string} eventName
- * @param {Function} listener
+ * @param {(...args: any[]) => void} listener
  * @param {string} label
  */
 function bindEventListener(ctx, eventName, listener, label) {
@@ -520,37 +599,66 @@ function bindEventListener(ctx, eventName, listener, label) {
 
 /**
  * 过滤可作为父会话候选的会话摘要（早于或等于目标创建时间且非自身）。
+ * @param {SessionSummary[]} summaries
+ * @param {string} targetId
+ * @param {number} targetTime
+ * @returns {SessionSummary[]}
  */
 function filterCandidateSummaries(summaries, targetId, targetTime) {
   return summaries.filter((s) => Boolean(s) && s.id !== targetId && s.createdAt <= targetTime)
 }
 
 /**
- * 针对省略 parentSession 的 seeded fork，收集候选会话日志并用前缀指纹推断父会话 id。
+ * 针对省略 parentSession 的 seeded fork，收集候选会话日志并用前缀指纹推断父会话。
+ * 若候选日志读取失败或存在多候选并列歧义，绝不静默归因到错误父会话。
  * @param {any} ctx
- * @param {{ id: string, header: any, inheritedEventCount: number, events: any[] }} targetSnap
- * @param {any} store
- * @returns {Promise<string | null>}
+ * @param {SessionLogSnapshot} targetSnap
+ * @param {RecapStore | undefined} store
+ * @returns {Promise<{ outcome: LineageOutcome, diagnostics: LineageDiagnostic[] }>}
  */
 async function inferCreatedParent(ctx, targetSnap, store) {
   const lineageMap = store && typeof store.mapOf === 'function' ? store.mapOf('lineage') : undefined
-  const summaries = (await listSessionSummaries(ctx, lineageMap)) ?? []
+  const { summaries, diagnostics } = await listSessionSummariesDetailed(ctx, lineageMap)
   const matched = summaries.find((s) => s.id === targetSnap.id)
-  if (matched && matched.parentSession) return matched.parentSession
+  if (matched?.parentSession) {
+    return {
+      outcome: {
+        status: matched.lineageStatus,
+        parentId: matched.parentSession,
+        candidates: [...matched.lineageCandidates],
+        reason: matched.lineageReason,
+      },
+      diagnostics,
+    }
+  }
 
   const targetTime = targetSnap.header.createdAt ?? Infinity
   const eligible = filterCandidateSummaries(summaries, targetSnap.id, targetTime)
+  /** @type {SessionLogSnapshot[]} */
   const candidates = []
   for (const s of eligible) {
-    const snap = await readSessionLog(ctx, s.id)
-    if (!snap) return null
-    candidates.push(snap)
+    const res = await readSessionLogResult(ctx, s.id)
+    if (res.diagnostics.length > 0) diagnostics.push(...res.diagnostics)
+    if (!res.ok) {
+      return {
+        outcome: {
+          status: 'unknown',
+          parentId: undefined,
+          candidates: [],
+          reason: res.reason === 'host_error' ? 'candidate_read_failed' : 'candidate_missing',
+        },
+        diagnostics,
+      }
+    }
+    candidates.push(res.value)
   }
-  return inferParentId(targetSnap, candidates) ?? null
+  return { outcome: inferParent(targetSnap, candidates), diagnostics }
 }
 
 /**
  * 从会话对象读取有效 sessionId。
+ * @param {any} session
+ * @returns {string | undefined}
  */
 function extractSessionId(session) {
   const raw = session?.id ?? session?.header?.id
@@ -559,10 +667,13 @@ function extractSessionId(session) {
 
 /**
  * 从新建会话事件载荷中提取待追踪的 fork 基本信息。
+ * @param {any} session
+ * @returns {{ sessionId: string, header: SessionHeader, inheritedEventCount: number } | undefined}
  */
 function extractCreatedForkInfo(session) {
   const sessionId = extractSessionId(session)
   if (!sessionId) return undefined
+  /** @type {SessionHeader} */
   const header = session.header ?? {}
   if (header.origin === 'subagent') return undefined
   if (header.isSeeded !== true && !header.parentSession) return undefined
@@ -571,28 +682,60 @@ function extractCreatedForkInfo(session) {
 }
 
 /**
- * 解析新建 fork 会话的父会话 id（显式 parentSession 优先，否则按前缀指纹推断）。
+ * 解析新建 fork 会话的父会话推断结果（显式 parentSession 优先，否则按前缀指纹推断）。
+ * @param {any} ctx
+ * @param {any} session
+ * @param {{ sessionId: string, header: SessionHeader, inheritedEventCount: number }} info
+ * @param {RecapStore | undefined} store
+ * @returns {Promise<{ outcome: LineageOutcome, diagnostics: LineageDiagnostic[] }>}
  */
-async function resolveCreatedParentId(ctx, session, info, store) {
+async function resolveCreatedParent(ctx, session, info, store) {
   if (typeof info.header.parentSession === 'string' && info.header.parentSession) {
-    return info.header.parentSession
+    return {
+      outcome: {
+        status: 'authoritative',
+        parentId: info.header.parentSession,
+        candidates: [info.header.parentSession],
+        reason: 'header_parent_session',
+      },
+      diagnostics: [],
+    }
   }
-  const logSnap = await readSessionLog(ctx, info.sessionId)
-  const targetSnap = logSnap ?? {
-    id: info.sessionId,
-    header: info.header,
-    inheritedEventCount: info.inheritedEventCount,
-    events: Array.isArray(session.events) ? session.events : [],
-  }
+  const logRes = await readSessionLogResult(ctx, info.sessionId)
+  /** @type {SessionLogSnapshot} */
+  const targetSnap = logRes.ok
+    ? logRes.value
+    : {
+        id: info.sessionId,
+        header: info.header,
+        inheritedEventCount: info.inheritedEventCount,
+        events: Array.isArray(session.events) ? session.events : [],
+      }
   try {
-    return await inferCreatedParent(ctx, targetSnap, store)
-  } catch {
-    return null
+    const inferred = await inferCreatedParent(ctx, targetSnap, store)
+    return {
+      outcome: inferred.outcome,
+      diagnostics: [...logRes.diagnostics, ...inferred.diagnostics],
+    }
+  } catch (error) {
+    logForkWarning(ctx, `[session-recap] lineage inference failed for ${info.sessionId}`, error)
+    return {
+      outcome: {
+        status: 'unknown',
+        parentId: undefined,
+        candidates: [],
+        reason: 'candidate_read_failed',
+      },
+      diagnostics: logRes.diagnostics,
+    }
   }
 }
 
 /**
  * 判断 store 中是否已存在权威 explicit 血缘记录。
+ * @param {RecapStore | undefined} store
+ * @param {string} sessionId
+ * @returns {boolean}
  */
 function hasExplicitLineage(store, sessionId) {
   const existing = store && typeof store.get === 'function' ? store.get('lineage', sessionId) : null
@@ -600,10 +743,10 @@ function hasExplicitLineage(store, sessionId) {
 }
 
 /**
- * 为刚创建的 fork 会话推断父会话 id 并持久化血缘记录（绝不覆盖已有的 explicit 记录）。
+ * 为刚创建的 fork 会话推断父会话并持久化血缘记录（绝不覆盖已有的 explicit 记录，绝不静默误归因歧义分支）。
  * @param {any} ctx
  * @param {any} session
- * @param {any} store
+ * @param {RecapStore | undefined} store
  */
 async function recordCreatedLineage(ctx, session, store) {
   const info = extractCreatedForkInfo(session)
@@ -611,18 +754,30 @@ async function recordCreatedLineage(ctx, session, store) {
 
   await store.ready
   if (hasExplicitLineage(store, info.sessionId)) return
-  const parentId = await resolveCreatedParentId(ctx, session, info, store)
+  const { outcome, diagnostics } = await resolveCreatedParent(ctx, session, info, store)
+  if (diagnostics.length > 0) {
+    logForkWarning(
+      ctx,
+      `[session-recap] lineage capture encountered host read diagnostics for ${info.sessionId}`,
+      diagnostics,
+    )
+  }
   if (hasExplicitLineage(store, info.sessionId)) return
   await store.put('lineage', info.sessionId, {
-    parentId,
+    parentId: outcome.parentId ?? null,
     inheritedEventCount: info.inheritedEventCount,
-    source: 'inferred',
+    source: outcome.status === 'authoritative' ? 'authoritative' : 'inferred',
+    status: outcome.status,
+    reason: outcome.reason,
+    ...(outcome.candidates.length > 0 ? { candidates: outcome.candidates } : {}),
     forkedAt: Date.now(),
   })
 }
 
 /**
  * 解析并校验 POST /api/session-recap/fork-meta 请求体。
+ * @param {Request} request
+ * @returns {Promise<{ error: Response } | { error?: undefined, sessionId: string, parentId: string, increaseTitle: boolean }>}
  */
 async function parseForkMetaBody(request) {
   let body
@@ -641,11 +796,15 @@ async function parseForkMetaBody(request) {
       ),
     }
   }
-  return { sessionId, parentId, increaseTitle: body.increaseTitle === true }
+  return { sessionId, parentId, increaseTitle: body?.increaseTitle === true }
 }
 
 /**
  * 读取当前节点在持久化血缘表或会话头中的上一级父 id。
+ * @param {Map<string, any> | undefined} lineageMap
+ * @param {string} nodeId
+ * @param {SessionLogSnapshot | undefined} snap
+ * @returns {string | undefined}
  */
 function nextParentIdOf(lineageMap, nodeId, snap) {
   const rec = lineageMap ? lineageMap.get(nodeId) : undefined
@@ -656,11 +815,16 @@ function nextParentIdOf(lineageMap, nodeId, snap) {
 
 /**
  * 向上遍历血缘链，检测把 parentId 设为 sessionId 的父会话是否会成环。
+ * @param {any} ctx
+ * @param {{ lineageMap: Map<string, any> | undefined, sessionId: string, parentId: string, parentSnap: SessionLogSnapshot }} opts
+ * @returns {Promise<boolean>}
  */
 async function createsLineageCycle(ctx, opts) {
   const { lineageMap, sessionId, parentId, parentSnap } = opts
   const visited = new Set([sessionId])
+  /** @type {string | undefined} */
   let cur = parentId
+  /** @type {SessionLogSnapshot | undefined} */
   let curSnap = parentSnap
   while (cur) {
     if (visited.has(cur)) return true
@@ -673,6 +837,9 @@ async function createsLineageCycle(ctx, opts) {
 
 /**
  * 校验子会话继承前缀与候选父会话事件前缀是否吻合。
+ * @param {SessionLogSnapshot} childSnap
+ * @param {SessionLogSnapshot} parentSnap
+ * @returns {boolean}
  */
 function hasMatchingInheritedPrefix(childSnap, parentSnap) {
   const inheritedCount = childSnap.inheritedEventCount ?? 0
@@ -683,6 +850,9 @@ function hasMatchingInheritedPrefix(childSnap, parentSnap) {
 
 /**
  * 校验 fork-meta 声称的父子会话快照是否真实合法（普通 fork、非 subagent 父会话、前缀吻合且无环）。
+ * @param {any} ctx
+ * @param {{ sessionId: string, parentId: string, childSnap: SessionLogSnapshot | undefined, parentSnap: SessionLogSnapshot | undefined, store: RecapStore }} params
+ * @returns {Promise<string | null>}
  */
 async function validateForkMetaSnaps(ctx, params) {
   const { sessionId, parentId, childSnap, parentSnap, store } = params
@@ -704,6 +874,9 @@ async function validateForkMetaSnaps(ctx, params) {
 
 /**
  * 在 fork-meta 确认 `increaseTitle === true` 后，校验并记录唯一的 `fork-inherited` 标题台账。
+ * @param {any} ctx
+ * @param {{ sessionId: string, parentId: string, childSnap: SessionLogSnapshot, store: RecapStore }} params
+ * @returns {Promise<boolean>}
  */
 async function maybeRecordForkInheritedTitle(ctx, params) {
   const { sessionId, parentId, childSnap, store } = params
@@ -733,11 +906,20 @@ async function maybeRecordForkInheritedTitle(ctx, params) {
 
 /**
  * 构建 POST /api/session-recap/fork-meta 处理器：权威登记客户端发起的 fork 血缘与 increaseTitle 标记。
+ * @param {any} ctx
+ * @param {RecapStore | undefined} store
+ * @returns {(request: Request) => Promise<Response>}
  */
 function createForkMetaHandler(ctx, store) {
   return async (request) => {
     const parsed = await parseForkMetaBody(request)
     if (parsed.error) return parsed.error
+    if (!store) {
+      return jsonResponse(
+        { ok: false, code: 'storage_unavailable', error: '持久化存储未就绪' },
+        503,
+      )
+    }
     const { sessionId, parentId, increaseTitle } = parsed
 
     await store.ready
@@ -752,13 +934,21 @@ function createForkMetaHandler(ctx, store) {
       parentSnap,
       store,
     })
-    if (errMsg) return jsonResponse({ ok: false, code: 'invalid_request', error: errMsg }, 400)
+    if (errMsg || !childSnap) {
+      return jsonResponse(
+        { ok: false, code: 'invalid_request', error: errMsg ?? '目标会话不存在' },
+        400,
+      )
+    }
 
     if (store.get('lineage', sessionId)?.source !== 'explicit') {
       await store.put('lineage', sessionId, {
         parentId,
         inheritedEventCount: childSnap.inheritedEventCount ?? 0,
         source: 'explicit',
+        status: 'authoritative',
+        reason: 'persisted_explicit',
+        candidates: [parentId],
         at: Date.now(),
       })
       clearInferenceCache(ctx)
@@ -773,6 +963,8 @@ function createForkMetaHandler(ctx, store) {
 
 /**
  * 判断一条会话事件是否应触发分支自动起名检查。
+ * @param {SessionEvent | null | undefined} event
+ * @returns {boolean}
  */
 function isRenameTriggerEvent(event) {
   return isUserMessage(event) || event?.type === 'turn/end'
@@ -780,6 +972,11 @@ function isRenameTriggerEvent(event) {
 
 /**
  * 处理单条 session/event 通知（触发自动起名检查，不记录猜测式标题台账）。
+ * @param {any} ctx
+ * @param {ForkRuntimeState} state
+ * @param {any} config
+ * @param {RecapStore | undefined} store
+ * @returns {(session: any, event: SessionEvent) => void}
  */
 function onSessionEvent(ctx, state, config, store) {
   return (session, event) => {
@@ -788,7 +985,9 @@ function onSessionEvent(ctx, state, config, store) {
     if (!sessionId) return
     if (state.processed.has(sessionId) || state.inFlight.has(sessionId)) return
 
-    void executeRename(ctx, { sessionId, liveSession: session, config, store }).catch(() => {})
+    void executeRename(ctx, { sessionId, liveSession: session, config, store }).catch((error) => {
+      logForkWarning(ctx, `[session-recap] auto-rename failed for ${sessionId}`, error)
+    })
   }
 }
 
@@ -796,7 +995,7 @@ function onSessionEvent(ctx, state, config, store) {
  * 注册分支自动起名事件监听（监听 user/message 与 turn/end）。
  * @param {any} ctx Host context
  * @param {any} config 插件配置
- * @param {any} store 持久化存储
+ * @param {RecapStore | undefined} store 持久化存储
  */
 export function registerAutoRename(ctx, config, store) {
   if (config?.autoRename === false) return
@@ -814,7 +1013,7 @@ export function registerAutoRename(ctx, config, store) {
  * 注册完整的分支追踪：POST /api/session-recap/fork-meta 权威血缘接口 + session/created 兜底捕获 + 自动起名。
  * @param {any} ctx Host context
  * @param {any} config 插件配置
- * @param {any} store 持久化存储
+ * @param {RecapStore | undefined} store 持久化存储
  */
 export function registerForkTracking(ctx, config, store) {
   if (config?.features?.fork === false) return
@@ -828,7 +1027,9 @@ export function registerForkTracking(ctx, config, store) {
     ctx,
     'session/created',
     (session) => {
-      void recordCreatedLineage(ctx, session, store).catch(() => {})
+      void recordCreatedLineage(ctx, session, store).catch((error) => {
+        logForkWarning(ctx, '[session-recap] session/created lineage capture failed', error)
+      })
     },
     'session-recap: lineage-capture',
   )
