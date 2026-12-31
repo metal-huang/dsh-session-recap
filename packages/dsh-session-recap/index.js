@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Host half of the session-recap plugin.
  *
@@ -29,12 +30,13 @@ const DEFAULTS = {
   maxSiblings: 5,
   maxOutputTokens: 4096,
   language: 'auto',
+  /** @type {{ provider: string, model: string, reasoningEffort?: string } | null} */
   model: null,
 }
 
 /**
  * 合并用户配置与默认值（保留嵌套 features 开关）。
- * @param {any} config 插件配置
+ * @param {Record<string, any> | null | undefined} config 插件配置
  * @returns {typeof DEFAULTS}
  */
 function resolveConfig(config) {
@@ -53,7 +55,7 @@ function resolveConfig(config) {
 /**
  * Mount the Host half.
  * @param {any} ctx - Host context.
- * @param {any} config - Plugin config from cordis.patch.yml.
+ * @param {Record<string, any> | null | undefined} [config] - Plugin config from cordis.patch.yml.
  */
 export function apply(ctx, config) {
   const cfg = resolveConfig(config)

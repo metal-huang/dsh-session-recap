@@ -13,8 +13,9 @@
     "format:check": "node gate/format_check.mjs",
     "dup:check": "node gate/dup_check.mjs",
     "imports:check": "node gate/import_rules.mjs",
+    "types:check": "tsc -p tsconfig.check.json",
     "privacy:check": "node gate/privacy_check.mjs",
-    "check:fast": "pnpm run lint && pnpm run imports:check && pnpm run dup:check && pnpm run format:check && pnpm run privacy:check",
+    "check:fast": "pnpm run lint && pnpm run imports:check && pnpm run types:check && pnpm run dup:check && pnpm run format:check && pnpm run privacy:check",
     "test": "node --test \"test/**/*.test.js\"",
     "check": "pnpm run check:fast && pnpm test",
     "build": "node gate/build_plugin.mjs",
@@ -26,6 +27,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
+    "@types/node": "^26.6.12",
     "dsh-plugin-e2e": "^0.2.12",
     "esbuild": "^0.25.0",
     "eslint": "^9.0.0",
@@ -33,6 +35,7 @@
     "globals": "^15.0.0",
     "husky": "^9.1.0",
     "jscpd": "^5.0.0",
-    "prettier": "^3.3.0"
+    "prettier": "^3.3.0",
+    "typescript": "^7.1.2"
   }
 }

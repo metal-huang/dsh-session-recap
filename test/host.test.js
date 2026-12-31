@@ -1063,12 +1063,21 @@ test('does not persist wrong ancestor on session/created when a closer candidate
   // During failure, fork-tree must not freeze root-p1 as child-p1's parent.
   const duringFailure = await postJson(ctx, '/api/session-recap/fork-tree', {})
   assert.equal(duringFailure.data.byId['child-p1'].parentId, null)
+  assert.equal(duringFailure.data.byId['child-p1'].lineageStatus, 'unknown')
+  assert.equal(duringFailure.data.byId['child-p1'].lineageReason, 'candidate_read_failed')
+  assert.ok(
+    duringFailure.data.diagnostics.some(
+      (d) => d.code === 'session_read_failed' && d.sessionId === 'mid-p1',
+    ),
+  )
 
   // After mid-p1 read recovers, child-p1 resolves to mid-p1 (not root-p1).
   failMid = false
   const afterRecovery = await postJson(ctx, '/api/session-recap/fork-tree', {})
   assert.equal(afterRecovery.data.byId['child-p1'].parentId, 'mid-p1')
+  assert.equal(afterRecovery.data.byId['child-p1'].lineageStatus, 'exact')
   assert.equal(afterRecovery.data.byId['mid-p1'].parentId, 'root-p1')
+  assert.deepEqual(afterRecovery.data.diagnostics, [])
 })
 
 test('honors config.language and auto-detects session language using uiLanguage only as fallback', async () => {
@@ -1168,4 +1177,97 @@ test('rejects metadata-only sessions as empty_session without calling LLM and ex
   const okRecap = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-meta-only' })
   assert.equal(okRecap.data.ok, true)
   assert.equal(ctx.llmCalls.length, 1)
+})
+
+test('does not auto-attribute ambiguous multi-candidate forks on session/created or fork-tree until fork-meta resolves them', async () => {
+  const shared = [
+    {
+      seq: 0,
+      time: 100,
+      type: 'user/message',
+      data: {
+        id: 'dup-0',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '共享问题' }],
+      },
+    },
+    {
+      seq: 1,
+      time: 110,
+      type: 'assistant/message',
+      data: { id: 'dup-1', content: [{ type: 'text', text: '共享回答' }] },
+    },
+  ]
+  const root1 = makeSession('root-1', { title: '根会话一', createdAt: 100, events: [...shared] })
+  const root2 = makeSession('root-2', { title: '根会话二', createdAt: 120, events: [...shared] })
+  const ambigFork = makeSession('fork-ambig', {
+    title: '歧义分支',
+    isSeeded: true,
+    createdAt: 200,
+    inheritedEventCount: 2,
+    events: [...shared, userMsg(2, '本分支独立问题')],
+  })
+  const ctx = createMockCtx({ sessions: [root1, root2, ambigFork] })
+  apply(ctx, { autoRename: false })
+
+  ctx.emit('session/created', ambigFork)
+  await flushAsync()
+
+  const beforeMeta = await postJson(ctx, '/api/session-recap/fork-tree', {})
+  assert.equal(beforeMeta.status, 200)
+  assert.equal(beforeMeta.data.byId['fork-ambig'].parentId, null)
+  assert.equal(beforeMeta.data.byId['fork-ambig'].isFork, true)
+  assert.equal(beforeMeta.data.byId['fork-ambig'].lineageStatus, 'ambiguous')
+  assert.equal(beforeMeta.data.byId['fork-ambig'].lineageReason, 'multiple_candidates')
+  assert.deepEqual(beforeMeta.data.byId['fork-ambig'].lineageCandidates, ['root-1', 'root-2'])
+
+  const metaRes = await postJson(ctx, '/api/session-recap/fork-meta', {
+    sessionId: 'fork-ambig',
+    parentId: 'root-2',
+  })
+  assert.equal(metaRes.status, 200)
+
+  const afterMeta = await postJson(ctx, '/api/session-recap/fork-tree', {})
+  assert.equal(afterMeta.data.byId['fork-ambig'].parentId, 'root-2')
+  assert.equal(afterMeta.data.byId['fork-ambig'].lineageStatus, 'authoritative')
+  assert.equal(afterMeta.data.byId['fork-ambig'].lineageReason, 'persisted_explicit')
+})
+
+test('HTTP routes distinguish host read errors from missing and genuinely empty sessions with structured diagnostics', async () => {
+  const empty = makeSession('s-empty-ok', { title: '空会话', createdAt: 100, events: [] })
+  const broken = makeSession('s-broken', {
+    title: '故障会话',
+    createdAt: 200,
+    events: [userMsg(0, '正常内容')],
+  })
+  const ctx = createMockCtx({ sessions: [empty, broken], llm: () => '## 在做什么\n完成' })
+
+  const origLiveGet = ctx.sessions.get
+  ctx.sessions.get = (id) => (id === 's-broken' ? undefined : origLiveGet(id))
+  const origRead = ctx.sessionQuery.readSession
+  ctx.sessionQuery.readSession = async (id) => {
+    if (id === 's-broken') throw new Error('storage IO timeout')
+    return origRead(id)
+  }
+
+  apply(ctx, {})
+
+  const brokenGet = await postJson(ctx, '/api/session-recap/recap/get', { sessionId: 's-broken' })
+  assert.equal(brokenGet.data.ok, true)
+  assert.equal(brokenGet.data.sessionReadStatus, 'host_error')
+  assert.equal(brokenGet.data.diagnostics[0]?.code, 'session_read_failed')
+
+  const missingGet = await postJson(ctx, '/api/session-recap/recap/get', { sessionId: 's-none' })
+  assert.equal(missingGet.data.sessionReadStatus, 'not_found')
+  assert.deepEqual(missingGet.data.diagnostics, [])
+
+  const emptyGet = await postJson(ctx, '/api/session-recap/recap/get', { sessionId: 's-empty-ok' })
+  assert.equal(emptyGet.data.sessionReadStatus, 'ok')
+  assert.equal(emptyGet.data.hasContent, false)
+  assert.deepEqual(emptyGet.data.diagnostics, [])
+
+  const brokenRecap = await postJson(ctx, '/api/session-recap/recap', { sessionId: 's-broken' })
+  assert.equal(brokenRecap.data.ok, false)
+  assert.equal(brokenRecap.data.code, 'session_read_failed')
+  assert.equal(brokenRecap.data.diagnostics[0]?.code, 'session_read_failed')
 })

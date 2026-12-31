@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * 会话血缘识别、前缀指纹推断、权威标题读取与分叉树构建。
  *
@@ -6,14 +7,159 @@
  * DSH 0.2.2-rc.5 契约：普通用户 fork 具有 `header.isSeeded === true`、
  * `header.origin !== 'subagent'`、`inheritedEventCount > 0`，且省略 `header.parentSession`；
  * 其前 `inheritedEventCount` 条事件与来源父会话完全一致，可借前缀指纹恢复直接父会话。
+ *
+ * 血缘推断结果显式区分为四态：
+ * - `authoritative`：来自会话头 `header.parentSession` 或权威持久化 `explicit` 记录
+ * - `exact`：唯一最高层候选父会话命中前缀指纹，或已持久化的确定推断结果
+ * - `ambiguous`：多个最高层候选父会话同时匹配前缀指纹（绝不静默误归因）
+ * - `unknown`：非分叉、无匹配候选、缺失数据或宿主读取失败（由 `reason` 与 `diagnostics` 区分）
+ */
+
+/**
+ * @typedef {{ seq?: number, time?: number | string, type?: string, data?: { id?: string } & Record<string, unknown> }} SessionEvent
+ * @typedef {{
+ *   id?: string,
+ *   title?: string,
+ *   parentSession?: string,
+ *   origin?: string,
+ *   isSeeded?: boolean,
+ *   createdAt?: number,
+ *   inheritedEventCount?: number,
+ * }} SessionHeader
+ * @typedef {{
+ *   id: string,
+ *   header?: SessionHeader,
+ *   inheritedEventCount?: number,
+ *   events?: SessionEvent[],
+ * }} SessionSnapInput
+ * @typedef {{
+ *   id: string,
+ *   header: SessionHeader,
+ *   inheritedEventCount: number,
+ *   events: SessionEvent[],
+ * }} SessionLogSnapshot
+ * @typedef {{ count: number, first: string, cut: string }} PrefixFingerprint
+ * @typedef {'authoritative' | 'exact' | 'ambiguous' | 'unknown'} LineageStatus
+ * @typedef {
+ *   | 'header_parent_session'
+ *   | 'persisted_explicit'
+ *   | 'persisted_inferred'
+ *   | 'prefix_unique'
+ *   | 'multiple_candidates'
+ *   | 'not_a_fork'
+ *   | 'missing_target'
+ *   | 'subagent_excluded'
+ *   | 'no_candidates'
+ *   | 'no_inherited_events'
+ *   | 'insufficient_events'
+ *   | 'no_matching_candidate'
+ *   | 'target_read_failed'
+ *   | 'target_missing'
+ *   | 'candidate_read_failed'
+ *   | 'candidate_missing'
+ *   | 'session_not_found'
+ * } LineageReason
+ * @typedef {{
+ *   status: LineageStatus,
+ *   parentId: string | undefined,
+ *   candidates: string[],
+ *   reason: LineageReason,
+ * }} LineageOutcome
+ * @typedef {'invalid_id' | 'not_found' | 'host_error' | 'service_unavailable'} ReadFailureReason
+ * @typedef {{
+ *   code: 'session_read_failed' | 'title_read_failed' | 'title_batch_read_failed' | 'session_list_failed',
+ *   source: string,
+ *   sessionId?: string,
+ *   message: string,
+ * }} LineageDiagnostic
+ * @typedef {{ title: string, source: { kind?: string } | undefined }} TitleInfo
+ * @typedef {{
+ *   parentId?: string | null,
+ *   parentSession?: string | null,
+ *   inheritedEventCount?: number,
+ *   source?: string,
+ *   status?: LineageStatus,
+ *   reason?: LineageReason,
+ *   candidates?: string[],
+ * }} PersistedLineageRecord
+ * @typedef {{
+ *   id: string,
+ *   title: string,
+ *   titleSource: { kind?: string } | undefined,
+ *   parentSession: string | undefined,
+ *   lineageStatus: LineageStatus,
+ *   lineageReason: LineageReason,
+ *   lineageCandidates: string[],
+ *   isSeeded: boolean,
+ *   inheritedEventCount: number,
+ *   createdAt: number,
+ * }} SessionSummary
+ * @typedef {{
+ *   id: string,
+ *   title: string,
+ *   parentSession: string | undefined,
+ *   isFork: boolean,
+ *   inheritedEventCount: number,
+ *   createdAt: number,
+ *   depth: number,
+ *   children: ForkTreeNode[],
+ * }} ForkTreeNode
+ * @typedef {{
+ *   stamp: string,
+ *   inheritedEventCount: number,
+ *   status: LineageStatus,
+ *   reason: LineageReason,
+ *   candidates: string[],
+ * }} NegativeCacheEntry
+ * @typedef {{ id: string, header: SessionHeader, liveInherited?: number }} RawSessionEntry
+ * @typedef {{ id: string, createdAt: number, reason: ReadFailureReason }} FailedReadRecord
+ */
+
+/**
+ * @template T
+ * @typedef {{
+ *   ok: true,
+ *   value: T,
+ *   source: 'query' | 'live',
+ *   reason: undefined,
+ *   diagnostics: LineageDiagnostic[],
+ * } | {
+ *   ok: false,
+ *   value: undefined,
+ *   source: undefined,
+ *   reason: ReadFailureReason,
+ *   diagnostics: LineageDiagnostic[],
+ * }} ReadResult
+ */
+
+/**
+ * @template T
+ * @typedef {{
+ *   attempted: boolean,
+ *   failed: boolean,
+ *   value: T | undefined,
+ *   diagnostic: LineageDiagnostic | undefined,
+ * }} ProbeResult
  */
 
 const DEFAULT_CONCURRENCY = 6
+
+/** @type {WeakMap<object, Map<string, NegativeCacheEntry>>} */
 const NEGATIVE_INFERENCE_CACHE = new WeakMap()
 
 /**
+ * 提取错误文本，供结构化诊断记录使用。
+ * @param {unknown} error
+ * @returns {string}
+ */
+function errorMessage(error) {
+  if (error instanceof Error) return error.message || error.name
+  return String(error ?? 'unknown error')
+}
+
+/**
  * 计算单条事件的稳定签名。
- * @param {any} event
+ * @param {SessionEvent | undefined} event
  * @returns {string}
  */
 function eventSig(event) {
@@ -22,7 +168,7 @@ function eventSig(event) {
 
 /**
  * 判断一条会话是否属于普通用户分叉（排除 subagent）。
- * @param {any} header 会话头
+ * @param {SessionHeader | null | undefined} header 会话头
  * @param {number} [inheritedEventCount=0] 继承事件数
  * @returns {boolean}
  */
@@ -34,9 +180,9 @@ export function isOrdinaryFork(header, inheritedEventCount = 0) {
 
 /**
  * 为继承前缀构造指纹（首条事件 + 切点末条事件）。
- * @param {any[]} events 事件数组
- * @param {number} inheritedEventCount 继承事件数
- * @returns {{ count: number, first: string, cut: string } | undefined}
+ * @param {SessionEvent[] | undefined} events 事件数组
+ * @param {number | undefined} inheritedEventCount 继承事件数
+ * @returns {PrefixFingerprint | undefined}
  */
 export function prefixFingerprint(events, inheritedEventCount) {
   if (
@@ -56,8 +202,8 @@ export function prefixFingerprint(events, inheritedEventCount) {
 
 /**
  * 判断候选父会话的事件前缀是否与给定指纹一致。
- * @param {any[]} parentEvents 候选父会话事件数组
- * @param {{ count: number, first: string, cut: string } | undefined} fp 前缀指纹
+ * @param {SessionEvent[] | undefined} parentEvents 候选父会话事件数组
+ * @param {PrefixFingerprint | undefined} fp 前缀指纹
  * @returns {boolean}
  */
 export function matchesPrefix(parentEvents, fp) {
@@ -69,18 +215,18 @@ export function matchesPrefix(parentEvents, fp) {
 
 /**
  * 读取快照创建时间。
- * @param {any} snap
+ * @param {SessionSnapInput | null | undefined} snap
  * @param {number} [fallback=0]
  * @returns {number}
  */
 function createdAtOf(snap, fallback = 0) {
-  const header = snap && snap.header
+  const header = snap?.header
   return header && typeof header.createdAt === 'number' ? header.createdAt : fallback
 }
 
 /**
  * 读取快照继承事件数。
- * @param {any} snap
+ * @param {SessionSnapInput | null | undefined} snap
  * @returns {number}
  */
 function inheritedCountOf(snap) {
@@ -88,82 +234,124 @@ function inheritedCountOf(snap) {
 }
 
 /**
- * 比较候选父会话优先级：
- * 1. 优先选 `inheritedEventCount` 更大的直接祖先（在切点前实际贡献了更近的自有事件）；
- * 2. 同 `inheritedEventCount` 时选 `createdAt` 更早者；
- * 3. 同时间按字典序较早的 id 决胜。
- *
- * @param {any} candidate
- * @param {any} currentBest
- * @returns {boolean}
+ * 确定性排序候选父会话（按 `createdAt` 升序，同时间按 `id` 字典序）。
+ * @param {SessionSnapInput} a
+ * @param {SessionSnapInput} b
+ * @returns {number}
  */
-function isBetterParent(candidate, currentBest) {
-  if (!currentBest) return true
-  const candInherited = inheritedCountOf(candidate)
-  const bestInherited = inheritedCountOf(currentBest)
-  if (candInherited !== bestInherited) return candInherited > bestInherited
-  const candTime = createdAtOf(candidate, 0)
-  const bestTime = createdAtOf(currentBest, 0)
-  if (candTime !== bestTime) return candTime < bestTime
-  return String(candidate.id) < String(currentBest.id)
+function compareCandidates(a, b) {
+  const ta = createdAtOf(a, 0)
+  const tb = createdAtOf(b, 0)
+  if (ta !== tb) return ta - tb
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
 /**
  * 判断候选快照是否可作为目标快照的父会话。
  * 候选必须满足 `inheritedEventCount < target.inheritedEventCount`（同切点兄弟不包含切点自有事件，排除）。
- * @param {any} candidate
- * @param {any} targetSnap
- * @param {{ count: number, first: string, cut: string }} fp
- * @returns {boolean}
+ * @param {SessionSnapInput | null | undefined} candidate
+ * @param {SessionSnapInput} targetSnap
+ * @param {PrefixFingerprint} fp
+ * @returns {candidate is SessionSnapInput}
  */
 function isCandidateParent(candidate, targetSnap, fp) {
   if (!candidate || candidate.id === targetSnap.id) return false
-  if (candidate.header && candidate.header.origin === 'subagent') return false
+  if (candidate.header?.origin === 'subagent') return false
   if (inheritedCountOf(candidate) >= fp.count) return false
   if (createdAtOf(candidate, 0) > createdAtOf(targetSnap, Infinity)) return false
   return matchesPrefix(candidate.events, fp)
 }
 
 /**
- * 在候选快照列表中查找最佳父会话 id。
- * @param {any} targetSnap
- * @param {Array<any>} candidateSnaps
- * @param {{ count: number, first: string, cut: string }} fp
- * @returns {string | undefined}
+ * 构造无父会话的推断结果对象。
+ * @param {'ambiguous' | 'unknown'} status
+ * @param {LineageReason} reason
+ * @param {string[]} [candidates=[]]
+ * @returns {LineageOutcome}
  */
-function selectBestParentId(targetSnap, candidateSnaps, fp) {
-  let best
-  for (const candidate of candidateSnaps) {
-    if (isCandidateParent(candidate, targetSnap, fp) && isBetterParent(candidate, best)) {
-      best = candidate
-    }
-  }
-  return best ? best.id : undefined
+function unresolvedOutcome(status, reason, candidates = []) {
+  return { status, parentId: undefined, candidates, reason }
 }
 
 /**
- * 为普通 fork 会话推断直接父会话 id。
+ * 从所有前缀匹配的候选中筛选最高 `inheritedEventCount` 层；
+ * 仅当最高层存在唯一候选时返回 `exact`，多个并列候选时诚实返回 `ambiguous`。
+ * @param {SessionSnapInput} targetSnap
+ * @param {SessionSnapInput[]} candidateSnaps
+ * @param {PrefixFingerprint} fp
+ * @returns {LineageOutcome}
+ */
+function resolveMatchedCandidates(targetSnap, candidateSnaps, fp) {
+  let maxInherited = -1
+  /** @type {SessionSnapInput[]} */
+  let topTier = []
+  for (const candidate of candidateSnaps) {
+    if (!isCandidateParent(candidate, targetSnap, fp)) continue
+    const count = inheritedCountOf(candidate)
+    if (count > maxInherited) {
+      maxInherited = count
+      topTier = [candidate]
+    } else if (count === maxInherited) {
+      topTier.push(candidate)
+    }
+  }
+  if (topTier.length === 0) return unresolvedOutcome('unknown', 'no_matching_candidate')
+  topTier.sort(compareCandidates)
+  if (topTier.length === 1) {
+    return {
+      status: 'exact',
+      parentId: topTier[0].id,
+      candidates: [topTier[0].id],
+      reason: 'prefix_unique',
+    }
+  }
+  return unresolvedOutcome(
+    'ambiguous',
+    'multiple_candidates',
+    topTier.map((c) => c.id),
+  )
+}
+
+/**
+ * 为普通 fork 会话推断直接父会话并返回显式四态结果（`authoritative` / `exact` / `ambiguous` / `unknown`）。
  *
- * 离线仅凭日志的回退推断要求 `candidate.inheritedEventCount < fp.count`
- * （DSH v4 中同切点兄弟与零自有事件父分支上的二次 fork 拥有完全相同的日志前缀；
- * 在线场景下的空父分支二次 fork 由 `POST /api/session-recap/fork-meta` 显式写入 `lineage` 表）。
+ * 离线仅凭日志的回退推断要求 `candidate.inheritedEventCount < fp.count`；
+ * 当最高层候选并列超过 1 个时，返回 `ambiguous` 且 `parentId` 为 `undefined`，绝不静默误归因。
  *
- * @param {{ id: string, header?: any, inheritedEventCount?: number, events?: any[] }} targetSnap
- * @param {Array<{ id: string, header?: any, inheritedEventCount?: number, events?: any[] }>} candidateSnaps
+ * @param {SessionSnapInput | null | undefined} targetSnap
+ * @param {SessionSnapInput[] | undefined} candidateSnaps
+ * @returns {LineageOutcome}
+ */
+export function inferParent(targetSnap, candidateSnaps) {
+  if (!targetSnap) return unresolvedOutcome('unknown', 'missing_target')
+  const header = targetSnap.header
+  if (header?.origin === 'subagent') return unresolvedOutcome('unknown', 'subagent_excluded')
+  if (typeof header?.parentSession === 'string' && header.parentSession) {
+    return {
+      status: 'authoritative',
+      parentId: header.parentSession,
+      candidates: [header.parentSession],
+      reason: 'header_parent_session',
+    }
+  }
+  if (!Array.isArray(candidateSnaps)) return unresolvedOutcome('unknown', 'no_candidates')
+
+  const inherited = inheritedCountOf(targetSnap)
+  if (inherited <= 0) return unresolvedOutcome('unknown', 'no_inherited_events')
+  const fp = prefixFingerprint(targetSnap.events, inherited)
+  if (!fp) return unresolvedOutcome('unknown', 'insufficient_events')
+  return resolveMatchedCandidates(targetSnap, candidateSnaps, fp)
+}
+
+/**
+ * 为普通 fork 会话推断直接父会话 id（仅在 `authoritative` 或 `exact` 时返回 id，歧义/未知返回 `undefined`）。
+ *
+ * @param {SessionSnapInput | null | undefined} targetSnap
+ * @param {SessionSnapInput[] | undefined} candidateSnaps
  * @returns {string | undefined}
  */
 export function inferParentId(targetSnap, candidateSnaps) {
-  if (!targetSnap) return undefined
-  const header = targetSnap.header
-  if (header && header.origin === 'subagent') return undefined
-  if (header && typeof header.parentSession === 'string' && header.parentSession) {
-    return header.parentSession
-  }
-  if (!Array.isArray(candidateSnaps)) return undefined
-
-  const fp = prefixFingerprint(targetSnap.events, targetSnap.inheritedEventCount)
-  if (!fp) return undefined
-  return selectBestParentId(targetSnap, candidateSnaps, fp)
+  return inferParent(targetSnap, candidateSnaps).parentId
 }
 
 /**
@@ -177,98 +365,234 @@ function getService(ctx, name) {
 }
 
 /**
- * 尝试通过 `sessionQuery.readSession` 读取快照。
+ * 组合两次主/备读取探针的结果与结构化诊断，区分缺失、服务不可用与宿主错误。
+ * @template T
+ * @param {ProbeResult<T>} primary
+ * @param {ProbeResult<T>} fallback
+ * @returns {ReadResult<T>}
+ */
+function combineReadProbes(primary, fallback) {
+  /** @type {LineageDiagnostic[]} */
+  const diagnostics = []
+  if (primary.diagnostic) diagnostics.push(primary.diagnostic)
+  if (fallback.diagnostic) diagnostics.push(fallback.diagnostic)
+
+  if (primary.value !== undefined) {
+    return { ok: true, value: primary.value, source: 'query', reason: undefined, diagnostics }
+  }
+  if (fallback.value !== undefined) {
+    return { ok: true, value: fallback.value, source: 'live', reason: undefined, diagnostics }
+  }
+  const reason =
+    primary.failed || fallback.failed
+      ? 'host_error'
+      : primary.attempted || fallback.attempted
+        ? 'not_found'
+        : 'service_unavailable'
+  return { ok: false, value: undefined, source: undefined, reason, diagnostics }
+}
+
+/**
+ * 构造未尝试读取的探针结果（宿主服务缺失）。
+ * @template T
+ * @returns {ProbeResult<T>}
+ */
+function unattemptedProbe() {
+  return { attempted: false, failed: false, value: undefined, diagnostic: undefined }
+}
+
+/**
+ * 构造已尝试但明确未找到目标的探针结果。
+ * @template T
+ * @returns {ProbeResult<T>}
+ */
+function missingProbe() {
+  return { attempted: true, failed: false, value: undefined, diagnostic: undefined }
+}
+
+/**
+ * 构造无异常探针结果（命中值或明确缺失）。
+ * @template T
+ * @param {T | undefined} value
+ * @returns {ProbeResult<T>}
+ */
+function okProbe(value) {
+  return { attempted: true, failed: false, value, diagnostic: undefined }
+}
+
+/**
+ * 构造宿主异常探针结果。
+ * @template T
+ * @param {LineageDiagnostic['code']} code
+ * @param {string} source
+ * @param {string} sessionId
+ * @param {unknown} error
+ * @returns {ProbeResult<T>}
+ */
+function failedProbe(code, source, sessionId, error) {
+  return {
+    attempted: true,
+    failed: true,
+    value: undefined,
+    diagnostic: { code, source, sessionId, message: errorMessage(error) },
+  }
+}
+
+/**
+ * 归一化标题服务返回为 `{ title, source }`。
+ * @param {any} res
+ * @returns {TitleInfo | undefined}
+ */
+function toTitleInfo(res) {
+  return typeof res?.title === 'string' ? { title: res.title, source: res.source } : undefined
+}
+
+/**
+ * 尝试通过 `sessionQuery.readSession` 读取快照并保留失败诊断。
  * @param {any} ctx
  * @param {string} sessionId
- * @returns {Promise<{ id: string, header: any, inheritedEventCount: number, events: any[] } | undefined>}
+ * @returns {Promise<ProbeResult<SessionLogSnapshot>>}
  */
-async function readLogFromQuery(ctx, sessionId) {
+async function probeLogFromQuery(ctx, sessionId) {
   const query = getService(ctx, 'sessionQuery')
-  if (typeof query?.readSession !== 'function') return undefined
+  if (typeof query?.readSession !== 'function') return unattemptedProbe()
   try {
     const snap = await query.readSession(sessionId)
-    if (!snap) return undefined
-    return {
+    if (!snap) return missingProbe()
+    return okProbe({
       id: sessionId,
       header: snap.session ?? snap.header ?? {},
       inheritedEventCount:
         typeof snap.inheritedEventCount === 'number' ? snap.inheritedEventCount : 0,
       events: Array.isArray(snap.events) ? snap.events : [],
-    }
-  } catch {
-    return undefined
+    })
+  } catch (error) {
+    return failedProbe('session_read_failed', 'sessionQuery.readSession', sessionId, error)
   }
 }
 
 /**
- * 回退从活会话 `ctx.sessions.get` 读取快照。
+ * 回退从活会话 `ctx.sessions.get` 读取快照并保留失败诊断。
  * @param {any} ctx
  * @param {string} sessionId
- * @returns {{ id: string, header: any, inheritedEventCount: number, events: any[] } | undefined}
+ * @returns {ProbeResult<SessionLogSnapshot>}
  */
-function readLogFromLive(ctx, sessionId) {
-  const live = getService(ctx, 'sessions')?.get?.(sessionId)
-  if (!live) return undefined
-  const header = live.header ?? {}
-  const inheritedEventCount =
-    typeof live.inheritedEventCount === 'number'
-      ? live.inheritedEventCount
-      : (header.inheritedEventCount ?? 0)
-  const rawEvents =
-    typeof live.snapshotEvents === 'function' ? [...live.snapshotEvents()] : live.events
-  return {
-    id: sessionId,
-    header,
-    inheritedEventCount,
-    events: Array.isArray(rawEvents) ? rawEvents : [],
+function probeLogFromLive(ctx, sessionId) {
+  const sessions = getService(ctx, 'sessions')
+  if (typeof sessions?.get !== 'function') return unattemptedProbe()
+  try {
+    const live = sessions.get(sessionId)
+    if (!live) return missingProbe()
+    const header = live.header ?? {}
+    const inheritedEventCount =
+      typeof live.inheritedEventCount === 'number'
+        ? live.inheritedEventCount
+        : (header.inheritedEventCount ?? 0)
+    const rawEvents =
+      typeof live.snapshotEvents === 'function' ? [...live.snapshotEvents()] : live.events
+    return okProbe({
+      id: sessionId,
+      header,
+      inheritedEventCount,
+      events: Array.isArray(rawEvents) ? rawEvents : [],
+    })
+  } catch (error) {
+    return failedProbe('session_read_failed', 'sessions.get', sessionId, error)
   }
+}
+
+/**
+ * 读取会话完整日志快照并返回结构化结果（区分命中、缺失、服务缺席与宿主读取失败）。
+ * @param {any} ctx Host context
+ * @param {string} sessionId 会话 id
+ * @returns {Promise<ReadResult<SessionLogSnapshot>>}
+ */
+export async function readSessionLogResult(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) {
+    return {
+      ok: false,
+      value: undefined,
+      source: undefined,
+      reason: 'invalid_id',
+      diagnostics: [],
+    }
+  }
+  const primary = await probeLogFromQuery(ctx, sessionId)
+  if (primary.value !== undefined) {
+    return { ok: true, value: primary.value, source: 'query', reason: undefined, diagnostics: [] }
+  }
+  const fallback = probeLogFromLive(ctx, sessionId)
+  return combineReadProbes(primary, fallback)
 }
 
 /**
  * 读取会话完整日志快照：优先 `sessionQuery.readSession`，回退到活会话 `ctx.sessions.get`。
  * @param {any} ctx Host context
  * @param {string} sessionId 会话 id
- * @returns {Promise<{ id: string, header: any, inheritedEventCount: number, events: any[] } | undefined>}
+ * @returns {Promise<SessionLogSnapshot | undefined>}
  */
 export async function readSessionLog(ctx, sessionId) {
-  if (!sessionId) return undefined
-  return (await readLogFromQuery(ctx, sessionId)) ?? readLogFromLive(ctx, sessionId)
+  return (await readSessionLogResult(ctx, sessionId)).value
 }
 
 /**
- * 从 `sessionQuery.readTitle` 读取权威标题。
+ * 从 `sessionQuery.readTitle` 读取权威标题并保留失败诊断。
  * @param {any} ctx
  * @param {string} sessionId
- * @returns {Promise<{ title: string, source: any } | undefined>}
+ * @returns {Promise<ProbeResult<TitleInfo>>}
  */
-async function readTitleFromQuery(ctx, sessionId) {
+async function probeTitleFromQuery(ctx, sessionId) {
   const query = getService(ctx, 'sessionQuery')
-  if (typeof query?.readTitle !== 'function') return undefined
+  if (typeof query?.readTitle !== 'function') return unattemptedProbe()
   try {
-    const res = await query.readTitle(sessionId)
-    return typeof res?.title === 'string' ? { title: res.title, source: res.source } : undefined
-  } catch {
-    return undefined
+    return okProbe(toTitleInfo(await query.readTitle(sessionId)))
+  } catch (error) {
+    return failedProbe('title_read_failed', 'sessionQuery.readTitle', sessionId, error)
   }
 }
 
 /**
- * 从活会话的 `sessionTitle.get` 读取权威标题。
+ * 从活会话的 `sessionTitle.get` 读取权威标题并保留失败诊断。
  * @param {any} ctx
  * @param {string} sessionId
- * @returns {{ title: string, source: any } | undefined}
+ * @returns {ProbeResult<TitleInfo>}
  */
-function readTitleFromLive(ctx, sessionId) {
+function probeTitleFromLive(ctx, sessionId) {
   const sessions = getService(ctx, 'sessions')
-  const live = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
   const titleService = getService(ctx, 'sessionTitle')
-  if (!live || typeof titleService?.get !== 'function') return undefined
-  try {
-    const res = titleService.get(live)
-    return typeof res?.title === 'string' ? { title: res.title, source: res.source } : undefined
-  } catch {
-    return undefined
+  if (typeof sessions?.get !== 'function' || typeof titleService?.get !== 'function') {
+    return unattemptedProbe()
   }
+  try {
+    const live = sessions.get(sessionId)
+    return okProbe(live ? toTitleInfo(titleService.get(live)) : undefined)
+  } catch (error) {
+    return failedProbe('title_read_failed', 'sessionTitle.get', sessionId, error)
+  }
+}
+
+/**
+ * 读取权威标题并返回结构化结果（永不读取侧栏 `displayTitle`）。
+ * @param {any} ctx Host context
+ * @param {string} sessionId 会话 id
+ * @returns {Promise<ReadResult<TitleInfo>>}
+ */
+export async function readAuthoritativeTitleResult(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) {
+    return {
+      ok: false,
+      value: undefined,
+      source: undefined,
+      reason: 'invalid_id',
+      diagnostics: [],
+    }
+  }
+  const primary = await probeTitleFromQuery(ctx, sessionId)
+  if (primary.value !== undefined) {
+    return { ok: true, value: primary.value, source: 'query', reason: undefined, diagnostics: [] }
+  }
+  const fallback = probeTitleFromLive(ctx, sessionId)
+  return combineReadProbes(primary, fallback)
 }
 
 /**
@@ -277,11 +601,10 @@ function readTitleFromLive(ctx, sessionId) {
  *
  * @param {any} ctx Host context
  * @param {string} sessionId 会话 id
- * @returns {Promise<{ title: string, source: any } | undefined>}
+ * @returns {Promise<TitleInfo | undefined>}
  */
 export async function readAuthoritativeTitle(ctx, sessionId) {
-  if (!sessionId) return undefined
-  return (await readTitleFromQuery(ctx, sessionId)) ?? readTitleFromLive(ctx, sessionId)
+  return (await readAuthoritativeTitleResult(ctx, sessionId)).value
 }
 
 /**
@@ -293,6 +616,7 @@ export async function readAuthoritativeTitle(ctx, sessionId) {
  * @returns {Promise<R[]>}
  */
 async function mapWithLimit(items, limit, worker) {
+  /** @type {R[]} */
   const results = new Array(items.length)
   let nextIndex = 0
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -309,7 +633,7 @@ async function mapWithLimit(items, limit, worker) {
 /**
  * 归一化单条原始会话记录（排除 subagent）。
  * @param {any} rec
- * @returns {{ id: string, header: any, liveInherited?: number } | undefined}
+ * @returns {RawSessionEntry | undefined}
  */
 function normalizeRawRecord(rec) {
   const header = rec?.header ?? {}
@@ -321,30 +645,58 @@ function normalizeRawRecord(rec) {
 }
 
 /**
- * 列出原始非 subagent 会话条目。
+ * 尝试通过 `sessions.list()` 读取活会话列表，失败时写入诊断。
  * @param {any} ctx
- * @returns {Promise<Array<{ id: string, header: any, liveInherited?: number }>>}
+ * @param {LineageDiagnostic[]} diagnostics
+ * @returns {any[] | undefined}
  */
-async function listRawEntries(ctx) {
+function listLiveRecords(ctx, diagnostics) {
+  const sessions = getService(ctx, 'sessions')
+  if (typeof sessions?.list !== 'function') return undefined
+  try {
+    return sessions.list()
+  } catch (error) {
+    diagnostics.push({
+      code: 'session_list_failed',
+      source: 'sessions.list',
+      message: errorMessage(error),
+    })
+    return undefined
+  }
+}
+
+/**
+ * 列出原始非 subagent 会话条目并收集宿主读取诊断。
+ * @param {any} ctx
+ * @param {LineageDiagnostic[]} diagnostics
+ * @returns {Promise<RawSessionEntry[]>}
+ */
+async function listRawEntries(ctx, diagnostics) {
   const query = getService(ctx, 'sessionQuery')
   let records
   if (typeof query?.listSessions === 'function') {
     try {
       records = await query.listSessions()
-    } catch {}
+    } catch (error) {
+      diagnostics.push({
+        code: 'session_list_failed',
+        source: 'sessionQuery.listSessions',
+        message: errorMessage(error),
+      })
+    }
   }
-  if (!Array.isArray(records)) {
-    const sessions = getService(ctx, 'sessions')
-    records = typeof sessions?.list === 'function' ? sessions.list() : []
-  }
+  if (!Array.isArray(records)) records = listLiveRecords(ctx, diagnostics)
   if (!Array.isArray(records)) return []
-  return records.map(normalizeRawRecord).filter(Boolean)
+  return records.map(normalizeRawRecord).filter(
+    /** @returns {item is RawSessionEntry} */
+    (item) => Boolean(item),
+  )
 }
 
 /**
  * 从单条 `readTitleSnapshots` 结果中提取 `{ title, source }`。
  * @param {any} result
- * @returns {{ title: string, source: any } | undefined}
+ * @returns {TitleInfo | undefined}
  */
 function parseTitleObservation(result) {
   if (result?.status !== 'fulfilled') return undefined
@@ -355,46 +707,73 @@ function parseTitleObservation(result) {
 }
 
 /**
- * 尝试通过 `sessionQuery.readTitleSnapshots` 批量获取标题。
+ * 处理单条 `readTitleSnapshots` 返回项并写入标题映射或诊断数组。
+ * @param {any} r
+ * @param {Map<string, TitleInfo>} map
+ * @param {LineageDiagnostic[]} diagnostics
+ */
+function applyTitleSnapshotItem(r, map, diagnostics) {
+  if (r?.status === 'rejected') {
+    diagnostics.push({
+      code: 'title_read_failed',
+      source: 'sessionQuery.readTitleSnapshots',
+      sessionId: typeof r.sessionId === 'string' ? r.sessionId : undefined,
+      message: errorMessage(r.reason),
+    })
+    return
+  }
+  const parsed = parseTitleObservation(r)
+  if (parsed && typeof r.sessionId === 'string') map.set(r.sessionId, parsed)
+}
+
+/**
+ * 尝试通过 `sessionQuery.readTitleSnapshots` 批量获取标题并收集失败诊断。
  * @param {any} ctx
  * @param {string[]} ids
- * @returns {Promise<Map<string, { title: string, source: any }> | undefined>}
+ * @param {LineageDiagnostic[]} diagnostics
+ * @returns {Promise<Map<string, TitleInfo> | undefined>}
  */
-async function readTitleBatchFromQuery(ctx, ids) {
+async function readTitleBatchFromQuery(ctx, ids, diagnostics) {
   const query = getService(ctx, 'sessionQuery')
   if (typeof query?.readTitleSnapshots !== 'function') return undefined
   try {
     const results = await query.readTitleSnapshots(ids)
     if (!Array.isArray(results)) return undefined
+    /** @type {Map<string, TitleInfo>} */
     const map = new Map()
-    for (const r of results) {
-      const parsed = parseTitleObservation(r)
-      if (parsed && typeof r.sessionId === 'string') map.set(r.sessionId, parsed)
-    }
+    for (const r of results) applyTitleSnapshotItem(r, map, diagnostics)
     return map
-  } catch {
+  } catch (error) {
+    diagnostics.push({
+      code: 'title_batch_read_failed',
+      source: 'sessionQuery.readTitleSnapshots',
+      message: errorMessage(error),
+    })
     return undefined
   }
 }
 
 /**
- * 批量读取会话权威标题。
+ * 批量读取会话权威标题并收集宿主读取诊断。
  * @param {any} ctx
  * @param {string[]} ids
- * @returns {Promise<Map<string, { title: string, source: any }>>}
+ * @param {LineageDiagnostic[]} diagnostics
+ * @returns {Promise<Map<string, TitleInfo>>}
  */
-async function batchReadTitles(ctx, ids) {
+async function batchReadTitles(ctx, ids, diagnostics) {
   if (ids.length === 0) return new Map()
-  const fromBatch = await readTitleBatchFromQuery(ctx, ids)
+  const fromBatch = await readTitleBatchFromQuery(ctx, ids, diagnostics)
   if (fromBatch) return fromBatch
 
+  /** @type {Map<string, TitleInfo>} */
   const map = new Map()
   const resolved = await mapWithLimit(ids, DEFAULT_CONCURRENCY, async (id) => ({
     id,
-    info: await readAuthoritativeTitle(ctx, id),
+    result: await readAuthoritativeTitleResult(ctx, id),
   }))
   for (const item of resolved) {
-    if (item.info) map.set(item.id, item.info)
+    if (item.result.diagnostics.length > 0) diagnostics.push(...item.result.diagnostics)
+    if (item.result.ok) map.set(item.id, item.result.value)
   }
   return map
 }
@@ -422,8 +801,8 @@ function computeCorpusStamp(summaries) {
 
 /**
  * 获取或初始化指定 ctx 的负向推断缓存。
- * @param {any} ctx
- * @returns {Map<string, { stamp: string, inheritedEventCount: number }> | undefined}
+ * @param {unknown} ctx
+ * @returns {Map<string, NegativeCacheEntry> | undefined}
  */
 function getNegativeCache(ctx) {
   if (!ctx || typeof ctx !== 'object') return undefined
@@ -436,8 +815,8 @@ function getNegativeCache(ctx) {
 }
 
 /**
- * 清除指定 ctx 的孤儿 fork 负向推断缓存。
- * @param {any} ctx Host context
+ * 清除指定 ctx 的孤儿/歧义 fork 负向推断缓存。
+ * @param {unknown} ctx Host context
  */
 export function clearInferenceCache(ctx) {
   if (ctx && typeof ctx === 'object') {
@@ -446,21 +825,25 @@ export function clearInferenceCache(ctx) {
 }
 
 /**
- * 筛选需要本轮执行父会话推断的 seeded 会话，跳过在当前语料指纹下已确认不可解析的孤儿。
- * @param {Array<any>} summaries
- * @param {Map<string, { stamp: string, inheritedEventCount: number }> | undefined} negCache
+ * 筛选需要本轮执行父会话推断的 seeded 会话，跳过在当前语料指纹下已确认结果的条目并恢复其状态。
+ * @param {SessionSummary[]} summaries
+ * @param {Map<string, NegativeCacheEntry> | undefined} negCache
  * @param {string} stamp
- * @returns {Array<any>}
+ * @returns {SessionSummary[]}
  */
 function filterInferenceTargets(summaries, negCache, stamp) {
+  /** @type {SessionSummary[]} */
   const targets = []
   for (const item of summaries) {
     if (!item.isSeeded || item.parentSession) continue
-    const cached = negCache ? negCache.get(item.id) : undefined
+    const cached = negCache?.get(item.id)
     if (cached && cached.stamp === stamp) {
       if (item.inheritedEventCount === 0 && cached.inheritedEventCount > 0) {
         item.inheritedEventCount = cached.inheritedEventCount
       }
+      item.lineageStatus = cached.status
+      item.lineageReason = cached.reason
+      item.lineageCandidates = [...cached.candidates]
       continue
     }
     targets.push(item)
@@ -469,49 +852,81 @@ function filterInferenceTargets(summaries, negCache, stamp) {
 }
 
 /**
- * 判断是否存在早于或等于目标创建时间的候选日志读取失败。
- * 若候选集不完整，禁止用残缺候选集误选较远祖先，也禁止写入负向缓存。
- * @param {Array<{ id: string, createdAt: number }>} failedReads
+ * 检查是否存在早于或等于目标创建时间的候选日志读取失败，并区分宿主错误与缺失数据。
+ * @param {FailedReadRecord[]} failedReads
  * @param {{ id: string, createdAt: number }} item
- * @returns {boolean}
+ * @returns {LineageReason | undefined}
  */
-function hasIncompleteCandidates(failedReads, item) {
-  return failedReads.some((s) => s.id !== item.id && s.createdAt <= item.createdAt)
+function incompleteCandidatesReason(failedReads, item) {
+  const blocking = failedReads.filter((s) => s.id !== item.id && s.createdAt <= item.createdAt)
+  if (blocking.length === 0) return undefined
+  return blocking.some((s) => s.reason === 'host_error')
+    ? 'candidate_read_failed'
+    : 'candidate_missing'
 }
 
 /**
- * 将推断出的父会话写回摘要；若目标的候选日志存在读取失败，跳过推断与负向缓存以免误选较远祖先。
- * @param {Array<any>} targets
- * @param {Array<any>} snaps
- * @param {{ negCache: Map<string, { stamp: string, inheritedEventCount: number }> | undefined, stamp: string, failedReads: Array<{ id: string, createdAt: number }> }} cacheCtx
+ * 将推断结果写回单条摘要并更新负向缓存（候选不完整或读取失败时绝不写入负向缓存）。
+ * @param {SessionSummary} item
+ * @param {SessionLogSnapshot[]} snaps
+ * @param {{
+ *   snapById: Map<string, SessionLogSnapshot>,
+ *   readResultsById: Map<string, ReadResult<SessionLogSnapshot>>,
+ *   negCache: Map<string, NegativeCacheEntry> | undefined,
+ *   stamp: string,
+ *   failedReads: FailedReadRecord[],
+ * }} state
  */
-function applyInferredParents(targets, snaps, cacheCtx) {
-  const { negCache, stamp, failedReads } = cacheCtx
-  const snapById = new Map(snaps.map((snap) => [snap.id, snap]))
-  for (const item of targets) {
-    const snap = snapById.get(item.id)
-    if (!snap) continue
-    item.inheritedEventCount = snap.inheritedEventCount
-    if (hasIncompleteCandidates(failedReads, item)) continue
-    const parentId = inferParentId(snap, snaps)
-    if (parentId) {
-      item.parentSession = parentId
-      if (negCache) negCache.delete(item.id)
-    } else if (negCache) {
-      negCache.set(item.id, { stamp, inheritedEventCount: snap.inheritedEventCount })
-    }
+function applyInferredParentForItem(item, snaps, state) {
+  const snap = state.snapById.get(item.id)
+  if (!snap) {
+    const readRes = state.readResultsById.get(item.id)
+    item.lineageStatus = 'unknown'
+    item.lineageReason =
+      readRes && !readRes.ok && readRes.reason === 'host_error'
+        ? 'target_read_failed'
+        : 'target_missing'
+    item.lineageCandidates = []
+    return
+  }
+
+  item.inheritedEventCount = snap.inheritedEventCount
+  const blockedReason = incompleteCandidatesReason(state.failedReads, item)
+  if (blockedReason) {
+    item.lineageStatus = 'unknown'
+    item.lineageReason = blockedReason
+    item.lineageCandidates = []
+    return
+  }
+
+  const outcome = inferParent(snap, snaps)
+  item.lineageStatus = outcome.status
+  item.lineageReason = outcome.reason
+  item.lineageCandidates = [...outcome.candidates]
+  if (outcome.parentId) {
+    item.parentSession = outcome.parentId
+    state.negCache?.delete(item.id)
+  } else {
+    state.negCache?.set(item.id, {
+      stamp: state.stamp,
+      inheritedEventCount: snap.inheritedEventCount,
+      status: outcome.status,
+      reason: outcome.reason,
+      candidates: [...outcome.candidates],
+    })
   }
 }
 
 /**
  * 为缺失 `parentSession` 的 seeded 会话按需读取日志并推断直接父会话。
- * 同一语料指纹下已判定无法解析的孤儿 fork 直接命中负向缓存，避免重复全量扫描；
- * 若候选日志存在读取失败，则跳过推断与负向缓存以防止误选较远祖先并在恢复后自动重试。
+ * 同一语料指纹下已判定无法解析或歧义的 fork 命中负向缓存，避免重复全量扫描；
+ * 若候选日志存在读取失败或缺失，则跳过推断与负向缓存以防止误选较远祖先并在恢复后自动重试。
  * @param {any} ctx
- * @param {Array<any>} summaries
+ * @param {SessionSummary[]} summaries
+ * @param {LineageDiagnostic[]} diagnostics
  * @returns {Promise<void>}
  */
-async function recoverMissingParents(ctx, summaries) {
+async function recoverMissingParents(ctx, summaries, diagnostics) {
   if (!summaries.some((s) => s.isSeeded && !s.parentSession)) return
 
   const stamp = computeCorpusStamp(summaries)
@@ -520,35 +935,102 @@ async function recoverMissingParents(ctx, summaries) {
   if (needInference.length === 0) return
 
   let maxTargetTime = 0
+  /** @type {Set<string>} */
   const targetIds = new Set()
   for (const item of needInference) {
     targetIds.add(item.id)
     if (item.createdAt > maxTargetTime) maxTargetTime = item.createdAt
   }
   const toRead = summaries.filter((s) => targetIds.has(s.id) || s.createdAt <= maxTargetTime)
-  const rawSnaps = await mapWithLimit(toRead, DEFAULT_CONCURRENCY, (s) => readSessionLog(ctx, s.id))
-  const failedReads = toRead.filter((_, i) => !rawSnaps[i])
-  const snaps = rawSnaps.filter(Boolean)
+  const readResults = await mapWithLimit(toRead, DEFAULT_CONCURRENCY, (s) =>
+    readSessionLogResult(ctx, s.id),
+  )
 
-  applyInferredParents(needInference, snaps, { negCache, stamp, failedReads })
+  /** @type {SessionLogSnapshot[]} */
+  const snaps = []
+  /** @type {Map<string, SessionLogSnapshot>} */
+  const snapById = new Map()
+  /** @type {Map<string, ReadResult<SessionLogSnapshot>>} */
+  const readResultsById = new Map()
+  /** @type {FailedReadRecord[]} */
+  const failedReads = []
+
+  for (let i = 0; i < toRead.length; i += 1) {
+    const summary = toRead[i]
+    const res = readResults[i]
+    readResultsById.set(summary.id, res)
+    if (res.diagnostics.length > 0) diagnostics.push(...res.diagnostics)
+    if (res.ok) {
+      snaps.push(res.value)
+      snapById.set(summary.id, res.value)
+    } else {
+      failedReads.push({ id: summary.id, createdAt: summary.createdAt, reason: res.reason })
+    }
+  }
+
+  const state = { snapById, readResultsById, negCache, stamp, failedReads }
+  for (const item of needInference) {
+    applyInferredParentForItem(item, snaps, state)
+  }
 }
 
 /**
- * 解析会话摘要的已知父会话 id。
- * @param {any} header
- * @param {any} saved
- * @returns {string | undefined}
+ * 从持久化血缘记录构造已知父会话状态。
+ * @param {PersistedLineageRecord | undefined} saved
+ * @returns {{
+ *   parentSession: string,
+ *   lineageStatus: LineageStatus,
+ *   lineageReason: LineageReason,
+ *   lineageCandidates: string[],
+ * } | undefined}
  */
-function resolveKnownParent(header, saved) {
-  if (header.parentSession) return header.parentSession
+function persistedLineageState(saved) {
   if (!saved) return undefined
-  return saved.parentId || saved.parentSession || undefined
+  const parent = saved.parentId || saved.parentSession
+  if (typeof parent !== 'string' || !parent) return undefined
+  const isAuth = saved.source === 'explicit' || saved.source === 'authoritative'
+  return {
+    parentSession: parent,
+    lineageStatus: isAuth ? 'authoritative' : 'exact',
+    lineageReason: isAuth ? 'persisted_explicit' : 'persisted_inferred',
+    lineageCandidates: [parent],
+  }
+}
+
+/**
+ * 解析会话摘要的已知父会话与初始血缘状态。
+ * @param {SessionHeader} header
+ * @param {PersistedLineageRecord | undefined} saved
+ * @returns {{
+ *   parentSession: string | undefined,
+ *   lineageStatus: LineageStatus,
+ *   lineageReason: LineageReason,
+ *   lineageCandidates: string[],
+ * }}
+ */
+function resolveKnownLineage(header, saved) {
+  if (typeof header.parentSession === 'string' && header.parentSession) {
+    return {
+      parentSession: header.parentSession,
+      lineageStatus: 'authoritative',
+      lineageReason: 'header_parent_session',
+      lineageCandidates: [header.parentSession],
+    }
+  }
+  const fromSaved = persistedLineageState(saved)
+  if (fromSaved) return fromSaved
+  return {
+    parentSession: undefined,
+    lineageStatus: 'unknown',
+    lineageReason: header.isSeeded ? 'no_matching_candidate' : 'not_a_fork',
+    lineageCandidates: [],
+  }
 }
 
 /**
  * 解析会话摘要的已知继承事件数。
- * @param {{ header: any, liveInherited?: number }} entry
- * @param {any} saved
+ * @param {RawSessionEntry} entry
+ * @param {PersistedLineageRecord | undefined} saved
  * @returns {number}
  */
 function resolveInheritedCount(entry, saved) {
@@ -559,17 +1041,22 @@ function resolveInheritedCount(entry, saved) {
 
 /**
  * 将单条原始记录与持久化血缘/权威标题组装为会话摘要。
- * @param {{ id: string, header: any, liveInherited?: number }} entry
- * @param {{ title: string, source: any } | undefined} titleInfo
- * @param {any} saved
+ * @param {RawSessionEntry} entry
+ * @param {TitleInfo | undefined} titleInfo
+ * @param {PersistedLineageRecord | undefined} saved
+ * @returns {SessionSummary}
  */
 function buildSummaryEntry(entry, titleInfo, saved) {
   const header = entry.header
+  const lineage = resolveKnownLineage(header, saved)
   return {
     id: entry.id,
     title: titleInfo ? titleInfo.title : '',
     titleSource: titleInfo ? titleInfo.source : undefined,
-    parentSession: resolveKnownParent(header, saved),
+    parentSession: lineage.parentSession,
+    lineageStatus: lineage.lineageStatus,
+    lineageReason: lineage.lineageReason,
+    lineageCandidates: lineage.lineageCandidates,
     isSeeded: Boolean(header.isSeeded),
     inheritedEventCount: resolveInheritedCount(entry, saved),
     createdAt: header.createdAt ?? 0,
@@ -577,18 +1064,21 @@ function buildSummaryEntry(entry, titleInfo, saved) {
 }
 
 /**
- * 列出全部非 subagent 会话摘要，含权威标题与推断后的父会话关系。
+ * 列出全部非 subagent 会话摘要及宿主读取诊断信息。
  * @param {any} ctx Host context
- * @param {Map<string, any>} [persistedLineage] 持久化血缘表
- * @returns {Promise<Array<{ id: string, title: string, titleSource: any, parentSession: string | undefined, isSeeded: boolean, inheritedEventCount: number, createdAt: number }>>}
+ * @param {Map<string, PersistedLineageRecord>} [persistedLineage] 持久化血缘表
+ * @returns {Promise<{ summaries: SessionSummary[], diagnostics: LineageDiagnostic[] }>}
  */
-export async function listSessionSummaries(ctx, persistedLineage = new Map()) {
-  const entries = await listRawEntries(ctx)
-  if (entries.length === 0) return []
+export async function listSessionSummariesDetailed(ctx, persistedLineage = new Map()) {
+  /** @type {LineageDiagnostic[]} */
+  const diagnostics = []
+  const entries = await listRawEntries(ctx, diagnostics)
+  if (entries.length === 0) return { summaries: [], diagnostics }
 
   const titles = await batchReadTitles(
     ctx,
     entries.map((e) => e.id),
+    diagnostics,
   )
 
   const summaries = entries.map((e) => {
@@ -599,14 +1089,24 @@ export async function listSessionSummaries(ctx, persistedLineage = new Map()) {
     return buildSummaryEntry(e, titles.get(e.id), saved)
   })
 
-  await recoverMissingParents(ctx, summaries)
-  return summaries
+  await recoverMissingParents(ctx, summaries, diagnostics)
+  return { summaries, diagnostics }
+}
+
+/**
+ * 列出全部非 subagent 会话摘要，含权威标题与推断后的父会话关系。
+ * @param {any} ctx Host context
+ * @param {Map<string, PersistedLineageRecord>} [persistedLineage] 持久化血缘表
+ * @returns {Promise<SessionSummary[]>}
+ */
+export async function listSessionSummaries(ctx, persistedLineage = new Map()) {
+  return (await listSessionSummariesDetailed(ctx, persistedLineage)).summaries
 }
 
 /**
  * 确定性节点排序：按 `createdAt` 升序，同时间按 `id` 字典序。
- * @param {any} a
- * @param {any} b
+ * @param {{ createdAt: number, id: string }} a
+ * @param {{ createdAt: number, id: string }} b
  * @returns {number}
  */
 function compareNodes(a, b) {
@@ -616,26 +1116,31 @@ function compareNodes(a, b) {
 
 /**
  * 追踪从某节点出发的父链，若命中环则返回环上最早节点 id。
- * @param {any} start
- * @param {Map<string, any>} byId
+ * @param {ForkTreeNode} start
+ * @param {Map<string, ForkTreeNode>} byId
  * @param {Map<string, number>} state
  * @returns {string | undefined}
  */
 function traceCycleBreak(start, byId, state) {
+  /** @type {ForkTreeNode[]} */
   const path = []
+  /** @type {Map<string, number>} */
   const indexInPath = new Map()
+  /** @type {ForkTreeNode | undefined} */
   let cur = start
   while (cur && !state.has(cur.id)) {
     state.set(cur.id, 1)
     indexInPath.set(cur.id, path.length)
     path.push(cur)
+    /** @type {string | undefined} */
     const pid = cur.parentSession
     cur = pid && pid !== cur.id ? byId.get(pid) : undefined
   }
 
   let breakId
-  if (cur && state.get(cur.id) === 1 && indexInPath.has(cur.id)) {
-    const cycle = path.slice(indexInPath.get(cur.id))
+  const cycleStart = cur ? indexInPath.get(cur.id) : undefined
+  if (cur && state.get(cur.id) === 1 && cycleStart !== undefined) {
+    const cycle = path.slice(cycleStart)
     const earliest = cycle.reduce((best, node) => (compareNodes(node, best) < 0 ? node : best))
     breakId = earliest.id
   }
@@ -645,11 +1150,13 @@ function traceCycleBreak(start, byId, state) {
 
 /**
  * 找出所有环中需要提升为根的节点集合，防止孤立环整块丢失或死循环。
- * @param {Map<string, any>} byId
+ * @param {Map<string, ForkTreeNode>} byId
  * @returns {Set<string>}
  */
 function findCycleBreaks(byId) {
+  /** @type {Set<string>} */
   const breaks = new Set()
+  /** @type {Map<string, number>} */
   const state = new Map()
   for (const node of byId.values()) {
     if (state.has(node.id)) continue
@@ -661,7 +1168,7 @@ function findCycleBreaks(byId) {
 
 /**
  * 安全赋值每个节点的嵌套深度（带 visited 防环）。
- * @param {any} node
+ * @param {ForkTreeNode} node
  * @param {number} depth
  * @param {Set<string>} visited
  */
@@ -677,10 +1184,11 @@ function assignDepth(node, depth, visited) {
 
 /**
  * 从会话摘要构造树节点索引表。
- * @param {Array<any>} summaries
- * @returns {Map<string, any>}
+ * @param {Array<Partial<SessionSummary> & { id?: string }>} summaries
+ * @returns {Map<string, ForkTreeNode>}
  */
 function createTreeNodes(summaries) {
+  /** @type {Map<string, ForkTreeNode>} */
   const byId = new Map()
   for (const s of summaries) {
     if (!s || typeof s.id !== 'string') continue
@@ -701,23 +1209,25 @@ function createTreeNodes(summaries) {
 
 /**
  * 从会话摘要列表构建防环分叉森林。
- * @param {Array<any>} summaries
- * @returns {Array<{ id: string, title: string, parentSession: string | undefined, isFork: boolean, inheritedEventCount: number, createdAt: number, depth: number, children: Array<any> }>}
+ * @param {Array<Partial<SessionSummary> & { id?: string }>} summaries
+ * @returns {ForkTreeNode[]}
  */
 export function buildForkTree(summaries) {
   if (!Array.isArray(summaries)) return []
 
   const byId = createTreeNodes(summaries)
   const cycleBreaks = findCycleBreaks(byId)
+  /** @type {ForkTreeNode[]} */
   const roots = []
   for (const node of byId.values()) {
     const pid = node.parentSession
-    const attach = pid && pid !== node.id && !cycleBreaks.has(node.id) && byId.has(pid)
-    if (attach) byId.get(pid).children.push(node)
+    const parentNode = pid && pid !== node.id && !cycleBreaks.has(node.id) ? byId.get(pid) : null
+    if (parentNode) parentNode.children.push(node)
     else roots.push(node)
   }
 
   roots.sort(compareNodes)
+  /** @type {Set<string>} */
   const visited = new Set()
   for (const root of roots) assignDepth(root, 0, visited)
   return roots
@@ -725,9 +1235,10 @@ export function buildForkTree(summaries) {
 
 /**
  * 查找指定会话的直接父会话摘要。
- * @param {Array<any>} summaries
+ * @template {{ id?: string, parentSession?: string }} T
+ * @param {T[]} summaries
  * @param {string} sessionId
- * @returns {any | undefined}
+ * @returns {T | undefined}
  */
 export function findParent(summaries, sessionId) {
   if (!Array.isArray(summaries)) return undefined
@@ -738,10 +1249,11 @@ export function findParent(summaries, sessionId) {
 
 /**
  * 查找指定会话的同父兄弟分支列表（按 `createdAt` 升序截断至 `maxSiblings`）。
- * @param {Array<any>} summaries
+ * @template {{ id?: string, parentSession?: string, createdAt?: number }} T
+ * @param {T[]} summaries
  * @param {string} sessionId
  * @param {number} [maxSiblings=5]
- * @returns {Array<any>}
+ * @returns {T[]}
  */
 export function findSiblings(summaries, sessionId, maxSiblings = 5) {
   if (!Array.isArray(summaries)) return []
@@ -755,15 +1267,25 @@ export function findSiblings(summaries, sessionId, maxSiblings = 5) {
 }
 
 /**
- * 获取目标会话的完整血缘信息。
+ * 获取目标会话的完整血缘信息与诊断状态。
  * @param {any} ctx Host context
  * @param {string} sessionId 会话 id
- * @param {Map<string, any>} [persistedLineage] 持久化血缘表
+ * @param {Map<string, PersistedLineageRecord>} [persistedLineage] 持久化血缘表
  * @param {number} [maxSiblings=5] 最多返回兄弟数
- * @returns {Promise<{ target: any | undefined, parent: any | undefined, siblings: Array<any>, isFork: boolean, inheritedEventCount: number }>}
+ * @returns {Promise<{
+ *   target: SessionSummary | undefined,
+ *   parent: SessionSummary | undefined,
+ *   siblings: SessionSummary[],
+ *   isFork: boolean,
+ *   inheritedEventCount: number,
+ *   lineageStatus: LineageStatus,
+ *   lineageReason: LineageReason,
+ *   lineageCandidates: string[],
+ *   diagnostics: LineageDiagnostic[],
+ * }>}
  */
 export async function getLineage(ctx, sessionId, persistedLineage = new Map(), maxSiblings = 5) {
-  const summaries = await listSessionSummaries(ctx, persistedLineage)
+  const { summaries, diagnostics } = await listSessionSummariesDetailed(ctx, persistedLineage)
   const target = summaries.find((s) => s.id === sessionId)
   if (!target) {
     return {
@@ -772,11 +1294,25 @@ export async function getLineage(ctx, sessionId, persistedLineage = new Map(), m
       siblings: [],
       isFork: false,
       inheritedEventCount: 0,
+      lineageStatus: 'unknown',
+      lineageReason: 'session_not_found',
+      lineageCandidates: [],
+      diagnostics,
     }
   }
   const parent = findParent(summaries, sessionId)
   const siblings = findSiblings(summaries, sessionId, maxSiblings)
   const inheritedEventCount = target.inheritedEventCount ?? 0
   const isFork = Boolean(target.parentSession || target.isSeeded || inheritedEventCount > 0)
-  return { target, parent, siblings, isFork, inheritedEventCount }
+  return {
+    target,
+    parent,
+    siblings,
+    isFork,
+    inheritedEventCount,
+    lineageStatus: target.lineageStatus,
+    lineageReason: target.lineageReason,
+    lineageCandidates: [...target.lineageCandidates],
+    diagnostics,
+  }
 }

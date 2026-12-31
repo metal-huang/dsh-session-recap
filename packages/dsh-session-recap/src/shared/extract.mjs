@@ -1,9 +1,32 @@
+// @ts-check
 /**
  * 会话事件文本抽取、消息过滤、分叉切分与头尾折叠。
  *
  * 位于 shared 层：零本地相对导入、零平台包依赖。
  */
 
+/**
+ * @typedef {{ type?: string, text?: string }} ContentBlock
+ * @typedef {{ kind?: string }} EventSource
+ * @typedef {{
+ *   id?: string,
+ *   content?: string | ContentBlock[],
+ *   message?: { content?: string | ContentBlock[] },
+ *   name?: string,
+ *   input?: unknown,
+ *   arguments?: unknown,
+ *   source?: EventSource,
+ *   title?: string,
+ * }} SessionEventData
+ * @typedef {{
+ *   seq?: number,
+ *   time?: number | string,
+ *   type?: string,
+ *   data?: SessionEventData,
+ * }} SessionEvent
+ */
+
+/** @type {Record<string, string>} */
 const ROLE_PREFIX = {
   'user/message': '[User]',
   'assistant/message': '[Assistant]',
@@ -21,7 +44,10 @@ function extractContent(raw) {
   if (typeof raw === 'string') return raw
   if (!Array.isArray(raw)) return ''
   return raw
-    .filter((b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')
+    .filter(
+      /** @returns {b is { type: 'text', text: string }} */
+      (b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string',
+    )
     .map((b) => b.text)
     .join('\n')
 }
@@ -43,7 +69,7 @@ function compactToolInput(rawInput) {
 
 /**
  * 从工具调用事件载荷中构造紧凑文本。
- * @param {any} data
+ * @param {SessionEventData} data
  * @returns {string}
  */
 function formatToolCall(data) {
@@ -54,7 +80,7 @@ function formatToolCall(data) {
 
 /**
  * 从消息事件载荷中提取文本。
- * @param {any} data
+ * @param {SessionEventData} data
  * @returns {string}
  */
 function extractMessageText(data) {
@@ -70,7 +96,7 @@ function extractMessageText(data) {
  * 字符串或 `{ type: 'text', text }` 块数组）以及 `tool/call`（`[tool: <name>] <compact input>`）。
  * 其他事件类型返回空串。
  *
- * @param {any} event 会话事件
+ * @param {SessionEvent | null | undefined} event 会话事件
  * @returns {string} 纯文本，可能为空
  */
 export function extractText(event) {
@@ -91,7 +117,7 @@ export function extractText(event) {
  * `source.kind === 'user'` 直接为真；当 `source === undefined` 时仅在文本非空时为真。
  * `source.kind` 为 `system` / `tool` / `subagent` / `plugin` 等注入消息一律为假。
  *
- * @param {any} event 会话事件
+ * @param {SessionEvent | null | undefined} event 会话事件
  * @returns {boolean}
  */
 export function isUserMessage(event) {
@@ -113,7 +139,7 @@ function normalizeCut(value) {
 
 /**
  * 统计分叉切点（`inheritedEventCount`）之后的用户消息数。
- * @param {any[]} events 会话事件列表
+ * @param {SessionEvent[]} events 会话事件列表
  * @param {number} [inheritedEventCount=0] 分叉切点序号
  * @returns {number}
  */
@@ -133,16 +159,18 @@ export function countUserMessagesAfterFork(events, inheritedEventCount = 0) {
  * 以 `inheritedEventCount` 作为唯一分叉切点，将事件切分为继承段与本分支自有段。
  * 优先按 `event.seq < cut` / `>= cut` 划分，缺失 `seq` 时回退到数组下标。
  *
- * @param {any[]} events 会话事件列表
+ * @param {SessionEvent[]} events 会话事件列表
  * @param {number} [inheritedEventCount=0] 分叉切点
- * @returns {{ inherited: any[], own: any[] }}
+ * @returns {{ inherited: SessionEvent[], own: SessionEvent[] }}
  */
 export function splitInheritedAndOwn(events, inheritedEventCount = 0) {
   if (!Array.isArray(events) || events.length === 0) return { inherited: [], own: [] }
   const cut = normalizeCut(inheritedEventCount)
   if (cut === 0) return { inherited: [], own: [...events] }
 
+  /** @type {SessionEvent[]} */
   const inherited = []
+  /** @type {SessionEvent[]} */
   const own = []
   for (let i = 0; i < events.length; i += 1) {
     const event = events[i]
@@ -167,16 +195,17 @@ function clipText(text, limit) {
 
 /**
  * 将事件列表转为带角色前缀的非空条目。
- * @param {any[]} events
+ * @param {SessionEvent[]} events
  * @param {number} maxEventChars
  * @returns {string[]}
  */
 function collectEntries(events, maxEventChars) {
+  /** @type {string[]} */
   const entries = []
   for (const event of events) {
     const text = extractText(event).trim()
     if (!text) continue
-    const prefix = ROLE_PREFIX[event.type]
+    const prefix = typeof event.type === 'string' ? ROLE_PREFIX[event.type] : undefined
     if (!prefix) continue
     entries.push(clipText(`${prefix} ${text}`, maxEventChars))
   }
@@ -190,6 +219,7 @@ function collectEntries(events, maxEventChars) {
  * @returns {{ items: string[], count: number }}
  */
 function takeHead(entries, budget) {
+  /** @type {string[]} */
   const items = []
   let used = 0
   for (const entry of entries) {
@@ -212,6 +242,7 @@ function takeHead(entries, budget) {
  * @returns {{ items: string[], count: number }}
  */
 function takeTail(entries, startIndex, budget) {
+  /** @type {string[]} */
   const reversed = []
   let used = 0
   for (let i = entries.length - 1; i >= startIndex; i -= 1) {
@@ -237,6 +268,7 @@ function takeTail(entries, startIndex, budget) {
  */
 function joinFolded(headItems, tailItems, omitted) {
   if (omitted <= 0) return [...headItems, ...tailItems].join(SEPARATOR)
+  /** @type {string[]} */
   const parts = []
   if (headItems.length > 0) parts.push(headItems.join(SEPARATOR))
   parts.push(`[… omitted ${omitted} earlier events …]`)
@@ -250,7 +282,7 @@ function joinFolded(headItems, tailItems, omitted) {
  * 总长不超过 `maxChars` 时完整保留；超预算时约 35% 预算保留开头、约 60% 预算保留末尾，
  * 中间插入省略计数标记，兼顾开篇目标与最新进展。
  *
- * @param {any[]} events 会话事件列表
+ * @param {SessionEvent[]} events 会话事件列表
  * @param {number} [maxChars=60000] 总字符预算
  * @param {number} [maxEventChars=1500] 单条事件上限
  * @returns {string} 摘录文本

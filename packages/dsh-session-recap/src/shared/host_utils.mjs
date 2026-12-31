@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Host 侧公共基础设施：有界 JSON 请求读取、响应构造、模型路由解析、
  * 无依赖 LLM 流式收集与基于 DSH JSON KvUnit 的持久化存储封装。
@@ -5,13 +6,89 @@
  * 位于 shared 层：零本地相对导入、零 `@deepseek-ai/*` 裸导入。
  */
 
+/**
+ * @typedef {{ provider: string, model: string, reasoningEffort?: string }} LlmRoute
+ * @typedef {{
+ *   code: 'route_probe_failed',
+ *   source: string,
+ *   sessionId?: string,
+ *   message: string,
+ * }} RouteDiagnostic
+ * @typedef {'config' | 'request_header' | 'projection' | 'default'} LlmRouteSource
+ * @typedef {{
+ *   route: LlmRoute | undefined,
+ *   source: LlmRouteSource | undefined,
+ *   diagnostics: RouteDiagnostic[],
+ * }} LlmRouteResolution
+ * @typedef {{
+ *   provider: string,
+ *   model: string,
+ *   system?: string,
+ *   prompt: string,
+ *   maxTokens?: number,
+ *   signal?: AbortSignal,
+ *   reasoningEffort?: string | null,
+ * }} StreamLlmOptions
+ * @typedef {'initializing' | 'persistent' | 'memory_unavailable' | 'memory_fallback' | 'closed'} StorageMode
+ * @typedef {{
+ *   code:
+ *     | 'storage_unavailable'
+ *     | 'storage_open_failed'
+ *     | 'storage_write_failed'
+ *     | 'storage_delete_failed'
+ *     | 'storage_close_failed',
+ *   op: 'open' | 'put' | 'delete' | 'close',
+ *   domain: string,
+ *   table?: string,
+ *   key?: string,
+ *   message: string,
+ *   at: number,
+ * }} StorageDiagnostic
+ * @typedef {{
+ *   mode: StorageMode,
+ *   healthy: boolean,
+ *   domain: string,
+ *   diagnostics: StorageDiagnostic[],
+ * }} StoreDiagnosticsSnapshot
+ * @typedef {{
+ *   loadAll?: () => Promise<{ tables?: Record<string, Record<string, unknown>> } | null | undefined>,
+ *   putRecord: (table: string, key: string, value: unknown) => Promise<void>,
+ *   deleteRecord: (table: string, key: string) => Promise<void>,
+ *   close?: () => Promise<void>,
+ * }} JsonKvUnit
+ * @typedef {{
+ *   ready: Promise<void>,
+ *   get: (table: string, key: string) => any,
+ *   put: (table: string, key: string, value: unknown) => Promise<void>,
+ *   delete: (table: string, key: string) => Promise<void>,
+ *   entries: (table: string) => Array<[string, any]>,
+ *   mapOf: (table: string) => Map<string, any>,
+ *   getDiagnostics: () => StoreDiagnosticsSnapshot,
+ *   close: () => Promise<void>,
+ * }} RecapStore
+ */
+
 export const MAX_REQUEST_BYTES = 64 * 1024
 
 const STORE_TABLES = ['recaps', 'titles', 'lineage']
+const MAX_STORE_DIAGNOSTICS = 50
 
 const JSON_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
+}
+
+/**
+ * 提取错误文本用于结构化诊断记录。
+ * @param {unknown} error
+ * @returns {string}
+ */
+function formatErrorText(error) {
+  if (error instanceof Error) return error.message || error.name
+  if (error && typeof error === 'object' && 'message' in error) {
+    return String(/** @type {{ message?: unknown }} */ (error).message)
+  }
+  return String(error ?? 'unknown error')
 }
 
 /**
@@ -38,6 +115,7 @@ function concatBytes(chunks, totalLength) {
  */
 async function readBoundedBytes(body, maxBytes) {
   const reader = body.getReader()
+  /** @type {Uint8Array[]} */
   const chunks = []
   let total = 0
   try {
@@ -65,7 +143,7 @@ async function readBoundedBytes(body, maxBytes) {
 
 /**
  * 检查请求头 `content-length` 是否超过上限。
- * @param {any} request
+ * @param {{ headers?: Headers | { get?: (name: string) => string | null } }} request
  * @param {number} maxBytes
  * @returns {boolean}
  */
@@ -175,12 +253,12 @@ function mountStreamingRoute(host, path, safeHandler, label) {
  * @returns {any}
  */
 export function registerStreamingRoute(ctx, path, handler, label) {
+  /** @param {Request} request */
   async function safeHandler(request) {
     try {
       return await handler(request)
     } catch (error) {
-      const msg = error && error.message !== undefined ? error.message : error
-      return jsonResponse({ ok: false, code: 'internal_error', error: String(msg) }, 500)
+      return jsonResponse({ ok: false, code: 'internal_error', error: formatErrorText(error) }, 500)
     }
   }
 
@@ -188,7 +266,7 @@ export function registerStreamingRoute(ctx, path, handler, label) {
     return mountStreamingRoute(ctx, path, safeHandler, label)
   }
   if (typeof ctx?.inject === 'function') {
-    return ctx.inject(['connection'], (child) => {
+    return ctx.inject(['connection'], (/** @type {any} */ child) => {
       mountStreamingRoute(child, path, safeHandler, label)
     })
   }
@@ -197,18 +275,26 @@ export function registerStreamingRoute(ctx, path, handler, label) {
 
 /**
  * 归一化模型路由对象。
- * @param {any} candidate
- * @returns {{ provider: string, model: string, reasoningEffort?: string } | undefined}
+ * @param {unknown} candidate
+ * @returns {LlmRoute | undefined}
  */
 function normalizeRoute(candidate) {
   if (!candidate || typeof candidate !== 'object') return undefined
-  const { provider, model, reasoningEffort } = candidate
-  if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model) {
+  const raw = /** @type {{ provider?: unknown, model?: unknown, reasoningEffort?: unknown }} */ (
+    candidate
+  )
+  if (
+    typeof raw.provider !== 'string' ||
+    !raw.provider ||
+    typeof raw.model !== 'string' ||
+    !raw.model
+  ) {
     return undefined
   }
-  const route = { provider, model }
-  if (typeof reasoningEffort === 'string' && reasoningEffort) {
-    route.reasoningEffort = reasoningEffort
+  /** @type {LlmRoute} */
+  const route = { provider: raw.provider, model: raw.model }
+  if (typeof raw.reasoningEffort === 'string' && raw.reasoningEffort) {
+    route.reasoningEffort = raw.reasoningEffort
   }
   return route
 }
@@ -229,34 +315,50 @@ function lookupService(ctx, name) {
 }
 
 /**
- * 从活会话的 requestHeader 读取模型路由。
+ * 从活会话的 requestHeader 读取模型路由并记录探测错误。
  * @param {any} session
- * @returns {{ provider: string, model: string, reasoningEffort?: string } | undefined}
+ * @param {string} sessionId
+ * @param {RouteDiagnostic[]} diagnostics
+ * @returns {LlmRoute | undefined}
  */
-function routeFromRequestHeader(session) {
+function routeFromRequestHeader(session, sessionId, diagnostics) {
   if (typeof session.requestHeader !== 'function') return undefined
   try {
     const hdr = session.requestHeader()
     return normalizeRoute(hdr ? hdr.config : undefined)
-  } catch {
+  } catch (error) {
+    diagnostics.push({
+      code: 'route_probe_failed',
+      source: 'session.requestHeader',
+      sessionId,
+      message: formatErrorText(error),
+    })
     return undefined
   }
 }
 
 /**
- * 从 `sessionProjections` 的 `modelSelection` 读取模型路由。
+ * 从 `sessionProjections` 的 `modelSelection` 读取模型路由并记录探测错误。
  * @param {any} ctx
  * @param {any} session
- * @returns {{ provider: string, model: string, reasoningEffort?: string } | undefined}
+ * @param {string} sessionId
+ * @param {RouteDiagnostic[]} diagnostics
+ * @returns {LlmRoute | undefined}
  */
-function routeFromProjection(ctx, session) {
+function routeFromProjection(ctx, session, sessionId, diagnostics) {
   const projections = lookupService(ctx, 'sessionProjections')
   if (typeof projections?.stateOf !== 'function') return undefined
   try {
     const state = projections.stateOf(session, 'modelSelection')
     if (!state) return undefined
     return normalizeRoute(state.pending) ?? normalizeRoute(state.lastUsed)
-  } catch {
+  } catch (error) {
+    diagnostics.push({
+      code: 'route_probe_failed',
+      source: 'sessionProjections.stateOf',
+      sessionId,
+      message: formatErrorText(error),
+    })
     return undefined
   }
 }
@@ -265,18 +367,24 @@ function routeFromProjection(ctx, session) {
  * 从活会话对象及其投影状态中解析模型路由。
  * @param {any} ctx
  * @param {string | undefined} sessionId
- * @returns {{ provider: string, model: string, reasoningEffort?: string } | undefined}
+ * @param {RouteDiagnostic[]} diagnostics
+ * @returns {{ route: LlmRoute, source: 'request_header' | 'projection' } | undefined}
  */
-function resolveSessionRoute(ctx, sessionId) {
+function resolveSessionRoute(ctx, sessionId, diagnostics) {
   if (!sessionId) return undefined
   const sessions = lookupService(ctx, 'sessions')
   const session = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
   if (!session) return undefined
-  return routeFromRequestHeader(session) ?? routeFromProjection(ctx, session)
+
+  const fromHeader = routeFromRequestHeader(session, sessionId, diagnostics)
+  if (fromHeader) return { route: fromHeader, source: 'request_header' }
+
+  const fromProj = routeFromProjection(ctx, session, sessionId, diagnostics)
+  return fromProj ? { route: fromProj, source: 'projection' } : undefined
 }
 
 /**
- * 按优先级解析可用 LLM 路由：
+ * 按优先级解析可用 LLM 路由并返回来源与探测诊断：
  * 1. 插件显式配置 `configModel`
  * 2. 活会话 `requestHeader().config`
  * 3. `sessionProjections` 的 `modelSelection`（`pending ?? lastUsed`）
@@ -284,28 +392,49 @@ function resolveSessionRoute(ctx, sessionId) {
  *
  * @param {any} ctx Host context
  * @param {string} [sessionId]
- * @param {any} [configModel]
- * @returns {{ provider: string, model: string, reasoningEffort?: string } | undefined}
+ * @param {unknown} [configModel]
+ * @returns {LlmRouteResolution}
  */
-export function resolveLlmRoute(ctx, sessionId, configModel) {
+export function resolveLlmRouteDetailed(ctx, sessionId, configModel) {
+  /** @type {RouteDiagnostic[]} */
+  const diagnostics = []
   const fromConfig = normalizeRoute(configModel)
-  if (fromConfig) return fromConfig
+  if (fromConfig) return { route: fromConfig, source: 'config', diagnostics }
 
-  const fromSession = resolveSessionRoute(ctx, sessionId)
-  if (fromSession) return fromSession
+  const fromSession = resolveSessionRoute(ctx, sessionId, diagnostics)
+  if (fromSession) return { route: fromSession.route, source: fromSession.source, diagnostics }
 
   try {
-    const defaultModel = ctx?.get?.('agentDefaultModel') ?? ctx?.agentDefaultModel
-    return normalizeRoute(defaultModel?.currentSelection?.())
-  } catch {
-    return undefined
+    const defaultModel = lookupService(ctx, 'agentDefaultModel')
+    const route = normalizeRoute(defaultModel?.currentSelection?.())
+    return { route, source: route ? 'default' : undefined, diagnostics }
+  } catch (error) {
+    diagnostics.push({
+      code: 'route_probe_failed',
+      source: 'agentDefaultModel.currentSelection',
+      sessionId,
+      message: formatErrorText(error),
+    })
+    return { route: undefined, source: undefined, diagnostics }
   }
+}
+
+/**
+ * 按优先级解析可用 LLM 路由（兼容包装器）。
+ *
+ * @param {any} ctx Host context
+ * @param {string} [sessionId]
+ * @param {unknown} [configModel]
+ * @returns {LlmRoute | undefined}
+ */
+export function resolveLlmRoute(ctx, sessionId, configModel) {
+  return resolveLlmRouteDetailed(ctx, sessionId, configModel).route
 }
 
 /**
  * 提取 `finish` chunk 中的失败详情对象。
  * @param {any} chunk
- * @returns {any}
+ * @returns {{ code?: string, message?: string } | undefined}
  */
 function extractFinishFailure(chunk) {
   if (chunk.failure) return chunk.failure
@@ -323,6 +452,7 @@ function assertFinishOk(chunk) {
   const kind = typeof reason === 'string' ? reason : reason ? reason.kind : undefined
   if (kind !== 'error' && kind !== 'aborted') return
   const failure = extractFinishFailure(chunk)
+  /** @type {Error & { code?: string }} */
   const err = new Error(failure?.message || kind)
   if (failure?.code) err.code = failure.code
   throw err
@@ -330,12 +460,14 @@ function assertFinishOk(chunk) {
 
 /**
  * 判断错误是否为 `UNSUPPORTED_REASONING_EFFORT`。
- * @param {any} error
+ * @param {unknown} error
  * @returns {boolean}
  */
 function isUnsupportedEffort(error) {
-  const code = typeof error?.code === 'string' ? error.code : ''
-  const msg = typeof error?.message === 'string' ? error.message : String(error ?? '')
+  const errObj =
+    error && typeof error === 'object' ? /** @type {{ code?: unknown }} */ (error) : null
+  const code = typeof errObj?.code === 'string' ? errObj.code : ''
+  const msg = formatErrorText(error)
   return (
     code.includes('UNSUPPORTED_REASONING_EFFORT') || msg.includes('UNSUPPORTED_REASONING_EFFORT')
   )
@@ -343,9 +475,9 @@ function isUnsupportedEffort(error) {
 
 /**
  * 构造传给 `llm.stream()` 的请求参数。
- * @param {any} options
+ * @param {StreamLlmOptions} options
  * @param {boolean} includeEffort
- * @returns {Record<string, any>}
+ * @returns {Record<string, unknown>}
  */
 function buildStreamPayload(options, includeEffort) {
   const {
@@ -392,7 +524,7 @@ function textFromBlockEnd(chunk) {
 /**
  * 分类单个流分片。
  * @param {any} chunk
- * @returns {{ kind: 'delta' | 'block' | 'finish' | 'ignore', text?: string }}
+ * @returns {{ kind: 'delta' | 'block', text: string } | { kind: 'finish' | 'ignore' }}
  */
 function classifyChunk(chunk) {
   if (!chunk || typeof chunk !== 'object') return { kind: 'ignore' }
@@ -411,7 +543,9 @@ function classifyChunk(chunk) {
  * @returns {Promise<string>}
  */
 async function collectStreamText(stream) {
+  /** @type {string[]} */
   const parts = []
+  /** @type {string[]} */
   const fallbackParts = []
   for await (const chunk of stream) {
     const item = classifyChunk(chunk)
@@ -430,7 +564,7 @@ async function collectStreamText(stream) {
  * 若首次调用因 `UNSUPPORTED_REASONING_EFFORT` 失败，自动去掉 `reasoningEffort` 重试一次。
  *
  * @param {any} ctx Host context
- * @param {{ provider: string, model: string, system?: string, prompt: string, maxTokens?: number, signal?: AbortSignal, reasoningEffort?: string | null }} options
+ * @param {StreamLlmOptions} options
  * @returns {Promise<string>}
  */
 export async function streamLlmText(ctx, options) {
@@ -469,7 +603,7 @@ function logStoreWarning(ctx, message, error) {
  * 将磁盘全量快照回填到内存表，跳过启动期间已被同步写入/删除的键。
  * @param {Map<string, Map<string, any>>} tables
  * @param {Set<string>} touched
- * @param {any} snapshot
+ * @param {{ tables?: Record<string, Record<string, unknown>> } | null | undefined} snapshot
  */
 function hydrateTables(tables, touched, snapshot) {
   const diskTables = snapshot?.tables
@@ -493,7 +627,7 @@ function hydrateTables(tables, touched, snapshot) {
  * 从宿主 storage 服务查找 JSON KV facet 并打开指定域。
  * @param {any} ctx
  * @param {string} domainName
- * @returns {Promise<any>}
+ * @returns {Promise<JsonKvUnit | null>}
  */
 async function openJsonKvUnit(ctx, domainName) {
   const storage = lookupService(ctx, 'storage')
@@ -510,19 +644,38 @@ async function openJsonKvUnit(ctx, domainName) {
 }
 
 /**
+ * 记录有界存储诊断条目，防止长跑进程无限增长。
+ * @param {StorageDiagnostic[]} diagnostics
+ * @param {StorageDiagnostic} entry
+ */
+function pushStoreDiagnostic(diagnostics, entry) {
+  diagnostics.push(entry)
+  if (diagnostics.length > MAX_STORE_DIAGNOSTICS) {
+    diagnostics.splice(0, diagnostics.length - MAX_STORE_DIAGNOSTICS)
+  }
+}
+
+/**
  * 打开基于 DSH `storage.get('json').kv.open()` 的持久化存储；
- * 存储服务缺席或打开失败时自动降级为纯内存 Map。
+ * 存储服务缺席或打开失败时自动降级为纯内存 Map，并通过 `getDiagnostics()` 暴露运行模式与失败详情。
  *
- * 写路径先同步更新内存，再经单条串行写链异步落盘，磁盘错误仅记录不抛出。
+ * 写路径先同步更新内存，再经单条串行写链异步落盘，磁盘错误同时记入诊断缓冲与 logger，不抛出破坏主流程。
  *
  * @param {any} ctx Host context
  * @param {string} [domainName='session_recap']
- * @returns {{ ready: Promise<void>, get: (table: string, key: string) => any, put: (table: string, key: string, value: any) => Promise<void>, delete: (table: string, key: string) => Promise<void>, entries: (table: string) => Array<[string, any]>, mapOf: (table: string) => Map<string, any>, close: () => Promise<void> }}
+ * @returns {RecapStore}
  */
 export function openRecapStore(ctx, domainName = 'session_recap') {
+  /** @type {Map<string, Map<string, any>>} */
   const tables = new Map(STORE_TABLES.map((name) => [name, new Map()]))
+  /** @type {Set<string>} */
   const touched = new Set()
+  /** @type {StorageDiagnostic[]} */
+  const diagnostics = []
+  /** @type {JsonKvUnit | null} */
   let unit = null
+  /** @type {StorageMode} */
+  let mode = 'initializing'
   let closing = false
   let closed = false
   let hydrated = false
@@ -531,34 +684,79 @@ export function openRecapStore(ctx, domainName = 'session_recap') {
     try {
       const opened = await openJsonKvUnit(ctx, domainName)
       unit = opened
-      if (opened && !closing && typeof opened.loadAll === 'function') {
+      if (!opened) {
+        mode = 'memory_unavailable'
+        pushStoreDiagnostic(diagnostics, {
+          code: 'storage_unavailable',
+          op: 'open',
+          domain: domainName,
+          message: 'JSON KV storage backend unavailable; using in-memory fallback',
+          at: Date.now(),
+        })
+        return
+      }
+      if (!closing && typeof opened.loadAll === 'function') {
         hydrateTables(tables, touched, await opened.loadAll())
       }
+      mode = 'persistent'
     } catch (error) {
       logStoreWarning(ctx, `[session-recap] storage open failed for ${domainName}`, error)
       unit = null
+      mode = 'memory_fallback'
+      pushStoreDiagnostic(diagnostics, {
+        code: 'storage_open_failed',
+        op: 'open',
+        domain: domainName,
+        message: formatErrorText(error),
+        at: Date.now(),
+      })
     } finally {
       hydrated = true
       touched.clear()
     }
   })()
 
+  /** @type {Promise<void>} */
   let writeChain = ready
 
-  function enqueueWrite(label, task) {
+  /**
+   * 串行排队落盘写操作，并把磁盘异常记录到诊断缓冲。
+   * @param {{ code: 'storage_write_failed' | 'storage_delete_failed', op: 'put' | 'delete', table: string, key: string }} meta
+   * @param {(u: JsonKvUnit) => Promise<void>} task
+   * @returns {Promise<void>}
+   */
+  function enqueueWrite(meta, task) {
     if (closing) return Promise.resolve()
     const next = writeChain.then(async () => {
       if (closed || !unit) return
       try {
         await task(unit)
       } catch (error) {
-        logStoreWarning(ctx, `[session-recap] storage ${label} failed`, error)
+        logStoreWarning(
+          ctx,
+          `[session-recap] storage ${meta.op}(${meta.table}/${meta.key}) failed`,
+          error,
+        )
+        pushStoreDiagnostic(diagnostics, {
+          code: meta.code,
+          op: meta.op,
+          domain: domainName,
+          table: meta.table,
+          key: meta.key,
+          message: formatErrorText(error),
+          at: Date.now(),
+        })
       }
     })
     writeChain = next
     return next
   }
 
+  /**
+   * 获取或初始化内存表。
+   * @param {string} table
+   * @returns {Map<string, any>}
+   */
   function ensureMap(table) {
     let map = tables.get(table)
     if (!map) {
@@ -576,12 +774,16 @@ export function openRecapStore(ctx, domainName = 'session_recap') {
     put(table, key, value) {
       if (!hydrated) touched.add(`${table}\0${key}`)
       ensureMap(table).set(key, value)
-      return enqueueWrite(`put(${table}/${key})`, (u) => u.putRecord(table, key, value))
+      return enqueueWrite({ code: 'storage_write_failed', op: 'put', table, key }, (u) =>
+        u.putRecord(table, key, value),
+      )
     },
     delete(table, key) {
       if (!hydrated) touched.add(`${table}\0${key}`)
       tables.get(table)?.delete(key)
-      return enqueueWrite(`delete(${table}/${key})`, (u) => u.deleteRecord(table, key))
+      return enqueueWrite({ code: 'storage_delete_failed', op: 'delete', table, key }, (u) =>
+        u.deleteRecord(table, key),
+      )
     },
     entries(table) {
       return Array.from(tables.get(table)?.entries() ?? [])
@@ -589,10 +791,19 @@ export function openRecapStore(ctx, domainName = 'session_recap') {
     mapOf(table) {
       return ensureMap(table)
     },
+    getDiagnostics() {
+      return {
+        mode,
+        healthy: mode === 'persistent' && diagnostics.length === 0,
+        domain: domainName,
+        diagnostics: diagnostics.map((d) => ({ ...d })),
+      }
+    },
     async close() {
       closing = true
       await writeChain
       closed = true
+      mode = 'closed'
       const current = unit
       unit = null
       if (current && typeof current.close === 'function') {
@@ -600,6 +811,13 @@ export function openRecapStore(ctx, domainName = 'session_recap') {
           await current.close()
         } catch (error) {
           logStoreWarning(ctx, '[session-recap] storage close failed', error)
+          pushStoreDiagnostic(diagnostics, {
+            code: 'storage_close_failed',
+            op: 'close',
+            domain: domainName,
+            message: formatErrorText(error),
+            at: Date.now(),
+          })
         }
       }
     },
