@@ -45,7 +45,7 @@ if (diskSecondary.length > 0) {
   fail(`package root: secondary README not allowed (${diskSecondary.join(', ')})`)
 }
 if (!existsSync(join(PKG_DIR, 'client.js'))) {
-  fail('package root: missing built client.js (run `npm run build` first)')
+  fail('package root: missing built client.js (run `pnpm run build` first)')
 }
 
 const tmpRel = `.tmp-check-pack-${process.pid}`

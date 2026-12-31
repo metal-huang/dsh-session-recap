@@ -4,7 +4,7 @@
  * URLs from entering commits or CI.
  *
  * Usage:
- *   node gate/privacy_check.mjs           # scan all tracked files (CI / npm run check)
+ *   node gate/privacy_check.mjs           # scan all tracked files (CI / pnpm run check)
  *   node gate/privacy_check.mjs --staged  # scan staged files + git user.email (pre-commit)
  */
 
@@ -90,6 +90,21 @@ export function scanLockfileContent(text) {
   return issues
 }
 
+/** Scan pnpm-lock.yaml for local leaks or non-npmjs mirror registries. */
+export function scanPnpmLockfileContent(text) {
+  const issues = scanTextContent('pnpm-lock.yaml', text)
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i += 1) {
+    if (MIRROR_HOST.test(lines[i])) {
+      issues.push(
+        `pnpm-lock.yaml:${i + 1} uses local mirror -> reinstall from https://registry.npmjs.org/`,
+      )
+      if (issues.length >= 5) break
+    }
+  }
+  return issues
+}
+
 function listFiles(stagedOnly) {
   const args = stagedOnly
     ? ['-c', 'core.quotepath=false', 'diff', '--cached', '--name-only', '--diff-filter=ACMR']
@@ -126,6 +141,8 @@ function runCli() {
     const text = readFileSync(abs, 'utf8')
     if (rel === 'package-lock.json') {
       issues.push(...scanLockfileContent(text))
+    } else if (rel === 'pnpm-lock.yaml') {
+      issues.push(...scanPnpmLockfileContent(text))
     } else {
       issues.push(...scanTextContent(rel, text))
     }

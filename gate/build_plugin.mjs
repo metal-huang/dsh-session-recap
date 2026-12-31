@@ -2,7 +2,7 @@
  * Build the browser half from src/client.js.
  *
  * Kept as a gate script so the repo has one entry point for "produce the
- * artifact": `npm run build`. The plugin package keeps its own build.mjs, and
+ * artifact": `pnpm run build`. The plugin package keeps its own build.mjs, and
  * this wrapper just points at it from the repo root.
  */
 

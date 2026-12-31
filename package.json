@@ -5,9 +5,7 @@
   "type": "module",
   "license": "MIT",
   "description": "Repository root for the dsh-session-recap plugin: workspace, gate toolchain, and E2E tests.",
-  "workspaces": [
-    "packages/*"
-  ],
+  "packageManager": "pnpm@11.1.3",
   "scripts": {
     "prepare": "husky",
     "lint": "node gate/lint_runner.mjs",
@@ -16,12 +14,12 @@
     "dup:check": "node gate/dup_check.mjs",
     "imports:check": "node gate/import_rules.mjs",
     "privacy:check": "node gate/privacy_check.mjs",
-    "check:fast": "npm run lint && npm run imports:check && npm run dup:check && npm run format:check && npm run privacy:check",
+    "check:fast": "pnpm run lint && pnpm run imports:check && pnpm run dup:check && pnpm run format:check && pnpm run privacy:check",
     "test": "node --test \"test/**/*.test.js\"",
-    "check": "npm run check:fast && npm test",
+    "check": "pnpm run check:fast && pnpm test",
     "build": "node gate/build_plugin.mjs",
     "check:pack": "node scripts/check-pack.mjs",
-    "check:full": "npm run check && npm run build && npm run check:pack",
+    "check:full": "pnpm run check && pnpm run build && pnpm run check:pack",
     "ratchet:tighten": "node gate/ratchet_tighten.mjs",
     "e2e": "dsh-plugin-e2e run",
     "e2e:api": "dsh-plugin-e2e run --config e2e.api.config.mjs"
